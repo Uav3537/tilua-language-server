@@ -21,8 +21,8 @@ import { readdirSync, readFileSync, statSync } from "node:fs"
 import { dirname, resolve } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import {
-    parse, parseWithRecovery, analyzeScopes, analyzeTypes, moduleExports, getBinding, classesOf, exportsFingerprint,
-    findConfig, resolveTypeLibraries, moduleCandidates, sourceMapTypes, sourceMapOf, outputPathOf,
+    parse, parseWithRecovery, analyzeScopes, analyzeTypes, analyzeModule as analyzeModuleTypes, getBinding, classesOf, exportsFingerprint,
+    findConfig, resolveTypeLibraries, moduleCandidates, importExpressions, sourceMapTypes, sourceMapOf, outputPathOf, type TypedModule,
     type Program, type ScopeAnalysis, type TypeAnalysis, type ParseError, type ModuleExports,
     type Binding, type Identifier, type Type, type TiluaConfig, type ConfigProblem, type ProjectHost,
     type SourceMapTypes, type Directives,
@@ -48,12 +48,10 @@ export interface Analysis {
     /** Each module it imports, by path, with the exports it read from it. A
      *  module's text can change without its exports changing — an edit inside
      *  a function body — and then this analysis is still good. */
-    readonly imports: ReadonlyMap<string, ModuleExports>
+    readonly imports: Map<string, ModuleExports>
     /** Everything the analysis rests on, however far down: `dependencies`, plus
      *  every module reached through an import, with the text it was read at.
-     *  While these all still hold, nothing can have changed — and that holds
-     *  for a module in an import cycle too, which comparing exports cannot
-     *  tell: two analyses of a cycle never produce the same objects. */
+     *  While these all still hold, nothing can have changed. */
     closure: Map<string, string | undefined>
     /** It is part of an import cycle, whose members share one `closure`. */
     cyclic: boolean
@@ -168,42 +166,20 @@ export function pathKey(path: string): string {
     return key
 }
 
-/** What an import of a module still being analyzed up the chain sees, when
- *  there is nothing better yet: its names read as `any`. */
-const CYCLE: ModuleExports = { values: new Map(), types: new Map(), partial: true }
-
-/** How many passes a cycle gets, should its exports never come to rest. */
-const MAX_CYCLE_PASSES = 6
-
-/**
- * One analysis of a module and everything it imports.
- *
- * An import cycle can only be broken by letting one side see the other before
- * it is finished — as `any`. A value exported from the far side and inferred
- * from the near side then comes back as `any` too. So a run that met a cycle
- * goes again: the modules it analyzed are redone, and where an import meets a
- * module mid-analysis it reads that module's exports from the pass before
- * instead of `any`. A type crosses one such import per pass, so a cycle of
- * several modules takes several: the run stops when a pass changes no export
- * at those imports, the next one having nothing new to read. What the types
- * come to must not depend on which file was opened first.
- */
-interface Run {
-    /** Modules an import reached while they were still being analyzed. */
-    readonly cycles: Set<string>
-    /** Modules analyzed in this run — the ones a second pass redoes. */
-    readonly analyzed: Set<string>
-    /** Exports from the pass before, read in place of `any`. */
-    readonly provisional: Map<string, ModuleExports>
-    /** Modules an earlier pass analyzed that this one has not redone yet.
-     *  Their entries stay cached until then, for this pass to compare its
-     *  exports with. */
-    readonly redo: Set<string>
-    /** The latest analysis of each module the run went through, root included. */
+/** One request's checks: the modules it checked, and the cycles it met. */
+interface Request {
+    /** The latest analysis of each module the request checked. */
     readonly latest: Map<string, Analysis>
-    /** Modules whose cached exports stand without a freshness check: the rest
-     *  of a cycle, while one member is redone against them (`redoInCycle`). */
-    readonly settled: ReadonlySet<string>
+    /** Analyses that read a module still being checked, with what they read
+     *  (by key, the path it was read at). */
+    readonly cyclic: Map<Analysis, Map<string, string>>
+    /** The modules being checked now, by key: what an import back into one
+     *  of them reads. */
+    readonly building: Map<string, { module: TypedModule; speculative: boolean }>
+    /** Modules that read a speculative copy, however indirectly: kept only
+     *  for the request (`unkept`), never as the module. */
+    readonly tainted: Set<string>
+    readonly unkept: Map<string, ModuleExports>
 }
 
 // --------------------------------------------------------------------------
@@ -252,8 +228,8 @@ export class Analyzer {
     private readonly libraries = new Map<string, { source: string; program?: Program; problem?: ConfigProblem }>()
     /** Sourcemaps turned into types, by path, with what they were built from. */
     private readonly sourceMaps = new Map<string, { text: string; libraries: string; result: ReturnType<typeof sourceMapTypes> }>()
-    /** The analysis run in progress, if any. */
-    private run: Run | undefined
+    /** The request in progress, if any. */
+    private request: Request | undefined
 
     constructor(options: AnalyzerOptions = {}) {
         this.openDocument = options.openDocument
@@ -281,7 +257,6 @@ export class Analyzer {
         const source = document.getText()
         const same = cached?.version === document.version && cached.source === source
         if (cached && same && this.isFresh(cached)) return cached
-        if (cached?.cyclic && this.settleCycleEdit(cached) && same) return cached
         const analysis = this.asModule(document, source) ?? this.analyze(document.uri, document.version, source)
         this.cache.set(document.uri, analysis)
         return analysis
@@ -297,7 +272,9 @@ export class Analyzer {
         if (!module || module.analysis.source !== source || !this.isFresh(module.analysis)) return undefined
         // The URI the editor spells the file with, which is what every answer
         // about the document is sent back with.
-        return { ...module.analysis, uri: document.uri, version: document.version }
+        const analysis = { ...module.analysis, uri: document.uri, version: document.version }
+        exportsByAnalysis.set(analysis, module.exports)
+        return analysis
     }
 
     /** The document analysis `get` made of `path`'s text, if it is still good. */
@@ -318,19 +295,14 @@ export class Analyzer {
 
     private analyzeNow(uri: string, version: number, source: string, copy: boolean): Analysis {
         const path = pathOfUri(uri)
-        if (!path) return this.analyzeModule(uri, version, source, new Set())
-        const key = pathKey(path)
-        const speculative = copy || this.readFile(path) !== source
-        if (speculative) {
-            // A patched copy of a cycle's member reads the rest as they stand.
-            const known = this.cache.get(uri) ?? this.modules.get(key)?.analysis
-            const copy = known?.cyclic ? this.redoInCycle(uri, version, source, path, known.closure, true) : undefined
-            if (copy) return copy
-        }
-        return this.resolvingCycles(key, () => {
-            const analysis = this.analyzeModule(uri, version, source, new Set([key]), speculative)
-            return { result: analysis, exports: () => this.exportsFrom(analysis, new Set([key])) }
-        }, speculative)
+        const speculative = copy || (path !== undefined && this.readFile(path) !== source)
+        return this.inRequest(() => {
+            const analysis = this.analyzeModule(uri, version, source, speculative)
+            // What the file holds, analyzed: the module too, for whatever
+            // imports it — and something an edit to it has to compare with.
+            if (path && !speculative) this.keep(path, analysis)
+            return analysis
+        })
     }
 
     forget(uri: string): void {
@@ -352,10 +324,7 @@ export class Analyzer {
 
     /** What the module at `path` exports, analyzing it if need be. */
     exportsAt(path: string): ModuleExports | undefined {
-        return this.sweep(() => this.resolvingCycles(pathKey(path), () => {
-            const exports = this.exportsOf(path, new Set())
-            return { result: exports, exports: () => exports }
-        }))
+        return this.sweep(() => this.inRequest(() => this.exportsOf(path)))
     }
 
     /** Modules completion wanted the exports of and had no time to analyze. */
@@ -371,8 +340,8 @@ export class Analyzer {
      *  right name to offer.
      *
      *  Completion lists every module's exports on every keystroke, and a
-     *  module nobody has analyzed yet, or one a cycle's speculative pass threw
-     *  away, costs a whole analysis — seconds in a project that imports a
+     *  module nobody has analyzed yet, or one only a speculative copy read,
+     *  costs a whole analysis — seconds in a project that imports a
      *  lot, during which an editor's server answers nothing at all. With
      *  `deferListing` such a module is left for `warmNext` to do between
      *  requests, and `warmPending` says the list is missing some. */
@@ -647,206 +616,64 @@ export class Analyzer {
     }
 
     // ----------------------------------------------------------------- modules
+    //
+    // A module is checked once, after the modules it imports, so that it reads
+    // what their checks found. An import cycle needs no second pass: a module
+    // reached again while its own check is still going on further up reads as
+    // its declarations say (see `analyzeModule` in the parser).
 
-    /** Run one analysis of `root` and everything it imports; if that met an
-     *  import cycle, run it again with the last pass's exports standing in for
-     *  the `any` the cycle left, until they settle (see `Run`). A call made
-     *  while a run is already going is part of that run. */
-    private resolvingCycles<T>(
-        root: string,
-        analyzeRoot: () => { result: T; exports: () => ModuleExports | undefined },
-        speculative = false,
-    ): T {
-        if (this.run) return analyzeRoot().result
-        const run: Run = { cycles: new Set(), analyzed: new Set(), provisional: new Map(), redo: new Set(), latest: new Map(), settled: new Set() }
-        this.run = run
+    /** Run `body` as one request: the modules it checks, and the cycles it
+     *  meets. A call made while one is going on is part of it. */
+    private inRequest<T>(body: () => T): T {
+        if (this.request) return body()
+        const request: Request = { latest: new Map(), cyclic: new Map(), building: new Map(), tainted: new Set(), unkept: new Map() }
+        this.request = request
         try {
-            let last = analyzeRoot()
-            if (!run.cycles.size) return last.result
-
-            const fingerprints = new Map<string, string | undefined>()
-            for (let pass = 1; pass < MAX_CYCLE_PASSES; pass++) {
-                let settled = pass > 1
-                // The cycle points whose exports this pass changed.
-                const changed = new Set<string>()
-                for (const key of run.cycles) {
-                    const exports = key === root ? last.exports() : this.modules.get(key)?.exports
-                    if (exports && !exports.partial) run.provisional.set(key, exports)
-                    const fingerprint = exports && !exports.partial
-                        ? exportsFingerprint(exports, this.contextFor(key).libraryClasses)
-                        : undefined
-                    if (fingerprint === undefined || fingerprint !== fingerprints.get(key)) {
-                        settled = false
-                        changed.add(key)
-                    }
-                    fingerprints.set(key, fingerprint)
-                }
-                if (settled) break
-                // What read a cycle point whose exports changed read `any`, or
-                // what they were a pass ago, and is redone. A module whose
-                // closure reaches none of them read exactly what the next pass
-                // would give it: in a project of a few dozen modules, a pass
-                // over all of them is most of what a cycle costs.
-                for (const key of run.analyzed) {
-                    const analysis = run.latest.get(key)
-                    if (!analysis || [...analysis.closure.keys()].some(file => changed.has(pathKey(file)))) run.redo.add(key)
-                }
-                last = analyzeRoot()
-            }
-            // What the last pass never came back to is an earlier pass's,
-            // `any` and all.
-            for (const key of run.redo) this.modules.delete(key)
-            // The root is a module like the others now: an edit to it has
-            // something to compare its exports with.
-            const analysis = run.latest.get(root)
-            const exports = analysis && !speculative && !this.modules.has(root) ? last.exports() : undefined
-            if (analysis && exports) {
-                const fingerprint = exports.partial
-                    ? undefined
-                    : exportsFingerprint(exports, this.contextFor(pathOfUri(analysis.uri)).libraryClasses)
-                this.modules.set(root, { analysis, exports, fingerprint })
-            }
-            const members = this.settleCycles(run)
-            // What was analyzed against text that is not the file's — the
-            // copy completion patches — must not stand for the real thing.
-            if (speculative) for (const key of members) this.modules.delete(key)
-            return last.result
+            return body()
         } finally {
-            this.run = undefined
+            this.request = undefined
+            this.settleCycles(request)
         }
     }
 
-    /** One file of the cycle `analysis` belongs to changed: redo that file
-     *  alone, which is all an edit that leaves its exports as they were needs
-     *  — typing in a function body, nearly always. Returns whether it did;
-     *  otherwise the cycle has to be analyzed again as a whole. */
-    private settleCycleEdit(analysis: Analysis): boolean {
-        const edited = new Map<string, string>()
-        for (const [file, text] of analysis.closure) {
-            if (this.readFile(file) !== text) edited.set(pathKey(file), file)
-        }
-        if (edited.size !== 1) return false
-        // The members of one analysis of a cycle share one closure, and a new
-        // analysis of the whole cycle gives them a new one. Should this
-        // analysis be from an older one than its module is, it read exports
-        // the cycle no longer has: comparing the edited member's exports with
-        // the cached ones says nothing about what *this* analysis read.
-        const own = pathOfUri(analysis.uri)
-        if (own && this.modules.get(pathKey(own))?.analysis.closure !== analysis.closure) return false
-        const [file] = edited.values()
-        const source = this.readFile(file)
-        if (source === undefined) return false
-        const open = this.openDocument?.(file)
-        const uri = open?.uri ?? uriOfPath(file)
-        const redone = this.redoInCycle(uri, open?.version ?? -1, source, file, analysis.closure, false)
-        if (!redone) return false
-        // Whatever this sweep found stale on account of that file no longer is.
-        this.freshThisSweep?.clear()
-        return true
-    }
-
-    /** Analyze the member at `path` against the cached exports of the rest of
-     *  its cycle, whose shared `closure` is passed in. A speculative copy stops
-     *  there. A real edit goes on to replace the member, provided its exports
-     *  came out the same — the others then read exactly what they did. */
-    private redoInCycle(
-        uri: string,
-        version: number,
-        source: string,
-        path: string,
-        closure: Map<string, string | undefined>,
-        speculative: boolean,
-    ): Analysis | undefined {
-        if (this.run) return undefined
-        const key = pathKey(path)
-        const settled = new Set<string>()
-        for (const [file, text] of closure) {
-            const other = pathKey(file)
-            if (other === key) continue
-            if (this.readFile(file) !== text) return undefined
-            settled.add(other)
-        }
-        const run: Run = { cycles: new Set(), analyzed: new Set(), provisional: new Map(), redo: new Set(), latest: new Map(), settled }
-        this.run = run
-        try {
-            const analysis = this.analyzeModule(uri, version, source, new Set([key]), speculative)
-            const exports = this.exportsFrom(analysis, new Set([key]))
-            // Something had no cached exports to read, and got as far as this
-            // module again: this is no shortcut.
-            if (run.cycles.size) {
-                for (const other of run.analyzed) this.modules.delete(other)
-                return undefined
+    /** Give every member of the request's cycles the same closure, the union
+     *  of theirs: each of them read the others part way through, so what one
+     *  rests on, all do. And what a member read of one still being checked is
+     *  now that module's exports as kept, which is what a later freshness
+     *  check compares with. */
+    private settleCycles(request: Request): void {
+        if (!request.cyclic.size) return
+        const cycle = new Set<string>()
+        for (const read of request.cyclic.values()) for (const key of read.keys()) cycle.add(key)
+        for (const [analysis, read] of request.cyclic) {
+            for (const [key, path] of read) {
+                const kept = this.modules.get(key)?.exports ?? request.unkept.get(key)
+                if (kept) analysis.imports.set(path, kept)
             }
-            if (speculative) return analysis
-
-            const module = this.modules.get(key)
-            const fingerprint = exports.partial
-                ? undefined
-                : exportsFingerprint(exports, this.contextFor(path).libraryClasses)
-            // The cached member must be from the same analysis of the cycle as
-            // the closure (see `settleCycleEdit`), or its exports are not the
-            // ones the rest of it read.
-            if (fingerprint === undefined || !module || module.analysis.closure !== closure
-                || fingerprint !== module.fingerprint) return undefined
-            for (const [file, text] of analysis.closure) if (!closure.has(file)) closure.set(file, text)
-            for (const file of closure.keys()) if (pathKey(file) === key) closure.set(file, source)
-            analysis.closure = closure
-            analysis.cyclic = true
-            this.modules.set(key, { analysis, exports: module.exports, fingerprint })
-            return analysis
-        } finally {
-            this.run = undefined
         }
-    }
-
-    /** Give every member of the run's cycles the same closure, the union of
-     *  theirs: each of them saw the others part way through, so what one rests
-     *  on, all do. A module the cycle merely imports is not a member. Returns
-     *  the members. */
-    private settleCycles(run: Run): string[] {
-        const members = [...run.latest].filter(([key, analysis]) =>
-            run.cycles.has(key) || [...analysis.closure.keys()].some(file => run.cycles.has(pathKey(file))))
+        const members = [...request.latest].filter(([key, analysis]) =>
+            cycle.has(key) || [...analysis.closure.keys()].some(file => cycle.has(pathKey(file))))
         const closure = new Map<string, string | undefined>()
         for (const [, analysis] of members) for (const [file, text] of analysis.closure) closure.set(file, text)
         for (const [, analysis] of members) {
             analysis.closure = closure
             analysis.cyclic = true
         }
-        return members.map(([key]) => key)
     }
 
     /** Record that `closure`'s analysis read the module at `target`, and so
-     *  rests on whatever that module does.
-     *
-     *  A `target` still on the import chain (`importing`) was met through a
-     *  cycle: what was read from it is `any` or the last pass's exports, not
-     *  its cached module. That entry may be from before an edit, and its
-     *  closure then holds the old text of a file — copied here, it would make
-     *  this analysis look out of date for good, and every module importing it
-     *  would analyze it again, and again. The cycle's members get each other's
-     *  closures once the run is done (`settleCycles`). */
-    private restOn(closure: Map<string, string | undefined>, target: string, importing?: ReadonlySet<string>): void {
+     *  rests on whatever that module does — as its files are now, which is
+     *  what the module was found good against. A module still being checked
+     *  has no closure yet: the cycle's members get each other's once the
+     *  request is done (`settleCycles`). */
+    private restOn(closure: Map<string, string | undefined>, target: string): void {
         closure.set(target, this.readFile(target))
         const key = pathKey(target)
-        if (importing?.has(key)) return
+        if (this.request?.building.has(key)) return
         const module = this.modules.get(key)
-        if (module) for (const [file, text] of module.analysis.closure) closure.set(file, text)
+        if (module) for (const file of module.analysis.closure.keys()) closure.set(file, this.readFile(file))
     }
 
-    /** A module's exports, from its analysis. */
-    private exportsFrom(analysis: Analysis, importing: Set<string>): ModuleExports {
-        // Re-exports (`export ... from`) resolve relative to this module.
-        return moduleExports(analysis.program, analysis.scopes, analysis.types, specifier => {
-            const next = this.resolveModulePath(analysis.uri, specifier)
-            if (!next) return undefined
-            const exports = this.exportsOf(next, importing)
-            this.restOn(analysis.closure, next, importing)
-            return exports
-        })
-    }
-
-    /** `importing` holds every module on the current import chain, so an
-     *  import back into one of them is recognized as a cycle. */
     /** What analyzing a file of `path` starts from: its project, the
      *  definitions and global names it sees, and how undeclared names count. */
     private setupFor(path: string | undefined) {
@@ -885,83 +712,140 @@ export class Analyzer {
         return { analysis: { ...last, uri, version: -1, source, program, parseErrors: errors, directives, scopes }, known }
     }
 
-    /** `quiet`: nobody will read this analysis's diagnostics (a completion's
-     *  speculative copy), so the checks that only produce them are skipped. */
-    private analyzeModule(uri: string, version: number, source: string, importing: Set<string>, quiet = false): Analysis {
-        const path = pathOfUri(uri)
-        const { context, libs, globals, noLib, reportUndeclared } = this.setupFor(path)
-
-        const { program, errors, directives } = parseWithRecovery(source)
-        const scopes = analyzeScopes(program, { builtinGlobals: [...globals], reportUndeclared, noLib })
-        const dependencies = new Map(context.reads)
-        const imports = new Map<string, ModuleExports>()
-        const closure = new Map(context.reads)
-        const types = analyzeTypes(program, scopes, {
-            libs,
-            noLib,
-            diagnostics: !quiet,
-            reportUnknownTypes: reportUndeclared,
-            resolveModule: specifier => {
-                if (!path) return undefined
-                const candidates = this.candidatesFor(path, specifier)
-                const target = candidates.find(candidate => this.readFile(candidate) !== undefined)
-                if (!target) {
-                    // Remember where it was looked for. Otherwise creating the
-                    // file later would leave this module's "Cannot find module"
-                    // — and its unresolved types — cached until its own text
-                    // changed.
-                    for (const candidate of candidates) {
-                        dependencies.set(candidate, undefined)
-                        closure.set(candidate, undefined)
-                    }
-                    return undefined
-                }
-                const exports = this.exportsOf(target, importing)
-                if (exports) imports.set(target, exports)
-                this.restOn(closure, target, importing)
-                return exports
-            },
-        })
-        const analysis: Analysis = {
-            uri, version, source, program, parseErrors: errors, directives, scopes, types,
-            dependencies, imports, closure, cyclic: false, project: context.project,
-        }
-        if (path) this.run?.latest.set(pathKey(path), analysis)
-        return analysis
+    /** The file an import in the file at `path` names, if there is one —
+     *  and, when there is not, every place it was looked for. */
+    private importTarget(path: string, specifier: string): { target?: string; candidates: string[] } {
+        const candidates = this.candidatesFor(path, specifier)
+        return { target: candidates.find(candidate => this.readFile(candidate) !== undefined), candidates }
     }
 
-    private exportsOf(path: string, importing: Set<string>): ModuleExports | undefined {
+    /** Check one module. What it imports is checked first, unless it is
+     *  further up the chain being checked now — a cycle, which reads it as its
+     *  declarations say. `quiet`: nobody will read this analysis's diagnostics
+     *  (a completion's speculative copy), so the checks that only produce
+     *  them are skipped; nothing it leads to is kept either. */
+    private analyzeModule(uri: string, version: number, source: string, quiet = false): Analysis {
+        return this.inRequest(() => {
+            const request = this.request!
+            const path = pathOfUri(uri)
+            const key = path ? pathKey(path) : undefined
+            const { context, libs, globals, noLib, reportUndeclared } = this.setupFor(path)
+
+            const { program, errors, directives } = parseWithRecovery(source)
+            const scopes = analyzeScopes(program, { builtinGlobals: [...globals], reportUndeclared, noLib })
+            const dependencies = new Map(context.reads)
+            const imports = new Map<string, ModuleExports>()
+            const closure = new Map(context.reads)
+            /** Modules still being checked that this one read, by key. */
+            const inCycle = new Map<string, string>()
+            const typed = analyzeModuleTypes(program, scopes, {
+                libs,
+                noLib,
+                diagnostics: !quiet,
+                reportUnknownTypes: reportUndeclared,
+                resolveModule: specifier => {
+                    if (!path) return undefined
+                    const { target, candidates } = this.importTarget(path, specifier)
+                    if (!target) {
+                        // Remember where it was looked for. Otherwise creating the
+                        // file later would leave this module's "Cannot find module"
+                        // — and its unresolved types — cached until its own text
+                        // changed.
+                        for (const candidate of candidates) {
+                            dependencies.set(candidate, undefined)
+                            closure.set(candidate, undefined)
+                        }
+                        return undefined
+                    }
+                    const targetKey = pathKey(target)
+                    const building = request.building.get(targetKey)
+                    let exports: ModuleExports | undefined
+                    if (building) {
+                        // Up the chain: read as its declarations say.
+                        inCycle.set(targetKey, target)
+                        if (building.speculative && key) request.tainted.add(key)
+                        exports = building.module.exports
+                    } else {
+                        exports = this.exportsOf(target)
+                        if (key && request.tainted.has(targetKey)) request.tainted.add(key)
+                    }
+                    if (exports) imports.set(target, exports)
+                    this.restOn(closure, target)
+                    return exports
+                },
+            })
+            if (key) request.building.set(key, { module: typed, speculative: quiet })
+            try {
+                // What it imports first — any order is right for the types; this
+                // one has each import read what its check found, not what its
+                // declarations say.
+                if (path) {
+                    const specifiers = [
+                        ...importedSpecifiers(program),
+                        ...importExpressions(program).flatMap(e => (e.source.type === "StringLiteral" ? [e.source.value] : [])),
+                    ]
+                    for (const specifier of specifiers) {
+                        const { target } = this.importTarget(path, specifier)
+                        if (target && !request.building.has(pathKey(target))) this.exportsOf(target)
+                    }
+                }
+                const types = typed.check()
+                const analysis: Analysis = {
+                    uri, version, source, program, parseErrors: errors, directives, scopes, types,
+                    dependencies, imports, closure, cyclic: false, project: context.project,
+                }
+                exportsByAnalysis.set(analysis, typed.exports)
+                if (key) request.latest.set(key, analysis)
+                if (inCycle.size) request.cyclic.set(analysis, inCycle)
+                return analysis
+            } finally {
+                if (key) request.building.delete(key)
+            }
+        })
+    }
+
+    /** What the module at `path` exports, checking it if it has to be. */
+    private exportsOf(path: string): ModuleExports | undefined {
         const key = pathKey(path)
-        if (importing.has(key)) {
-            this.run?.cycles.add(key)
-            return this.run?.provisional.get(key) ?? CYCLE
-        }
+        const request = this.request
+        const building = request?.building.get(key)
+        if (building) return building.module.exports
         const source = this.readFile(path)
         if (source === undefined) return undefined
         const cached = this.modules.get(key)
-        if (cached && !this.run?.redo.has(key) && cached.analysis.source === source
-            && (this.run?.settled.has(key) || this.isFresh(cached.analysis))) {
+        if (cached && cached.analysis.source === source && (this.vouching.has(key) || this.isFresh(cached.analysis))) {
             return cached.exports
         }
-        importing.add(key)
-        try {
-            const analysis = this.asDocument(path, source) ?? this.analyzeModule(uriOfPath(path), -1, source, importing)
-            let exports = this.exportsFrom(analysis, importing)
-            const fingerprint = exports.partial
-                ? undefined
-                : exportsFingerprint(exports, this.contextFor(path).libraryClasses)
-            // The same exports as before, come to again: the modules that
-            // read the old ones read exactly this, so they stay as they are.
-            if (fingerprint !== undefined && cached?.fingerprint === fingerprint) exports = cached.exports
-            this.modules.set(key, { analysis, exports, fingerprint })
-            this.run?.latest.set(key, analysis)
-            this.run?.redo.delete(key)
-            this.run?.analyzed.add(key)
-            return exports
-        } finally {
-            importing.delete(key)
-        }
+        const unkept = request?.unkept.get(key)
+        if (unkept) return unkept
+        return this.inRequest(() => {
+            const analysis = this.asDocument(path, source) ?? this.analyzeModule(uriOfPath(path), -1, source)
+            return this.keep(path, analysis)
+        })
     }
+
+    /** Keep `analysis` as the module at `path`, and hand back its exports —
+     *  the ones kept before, when they say exactly the same: whatever read
+     *  those still reads what it would now. What read a speculative copy is
+     *  kept only for the request. */
+    private keep(path: string, analysis: Analysis): ModuleExports {
+        const key = pathKey(path)
+        let exports = exportsByAnalysis.get(analysis)!
+        if (this.request?.tainted.has(key)) {
+            this.request.unkept.set(key, exports)
+            return exports
+        }
+        const cached = this.modules.get(key)
+        const fingerprint = exportsFingerprint(exports, this.contextFor(path).libraryClasses)
+        if (fingerprint !== undefined && cached?.fingerprint === fingerprint) exports = cached.exports
+        this.modules.set(key, { analysis, exports, fingerprint })
+        return exports
+    }
+
+    /** Modules whose freshness is being decided further up: taken as they
+     *  are by what is checked in the meantime, which is what that decision
+     *  waits on. */
+    private readonly vouching = new Set<string>()
 
     /** Does every file `analysis` read — and everything the modules it
      *  imported read — still have the text it was analyzed against? */
@@ -985,36 +869,59 @@ export class Analyzer {
         const known = this.freshThisSweep?.get(analysis)
         if (known !== undefined) return known
         seen.add(analysis)
+        // A project whose folders now hold something else — a type library
+        // installed — is a project anew, whatever files the analysis read.
+        const path = pathOfUri(analysis.uri)
+        if (this.contextFor(path).project !== analysis.project) return false
         // Nothing it rests on has moved, which is nearly always: the end of it.
         if (this.unchanged(analysis.closure)) return true
-        // Something moved. Elsewhere the module may still export what it did,
-        // but a cycle's exports are new objects each time: it can only be redone.
-        if (analysis.cyclic) return false
-        for (const [path, source] of analysis.dependencies) {
-            if (this.readFile(path) !== source) return false
+        for (const [file, source] of analysis.dependencies) {
+            if (this.readFile(file) !== source) return false
         }
-        for (const [path, exports] of analysis.imports) {
-            if (this.currentExports(path, seen) !== exports) return false
+        // Something moved. The modules it imports may still export what they
+        // did — an edit inside a function body — and then it is still good.
+        const key = path ? pathKey(path) : undefined
+        const vouched = key !== undefined && !this.vouching.has(key)
+        if (vouched) this.vouching.add(key)
+        try {
+            for (const [imported, exports] of analysis.imports) {
+                if (this.currentExports(imported, seen) !== exports) return false
+            }
+        } finally {
+            if (vouched) this.vouching.delete(key!)
         }
+        // Good as it is, against the files as they are now: what it rests on
+        // is those, and the next check need look no further.
+        for (const file of analysis.closure.keys()) analysis.closure.set(file, this.readFile(file))
         return true
     }
 
     /** What the module at `path` exports now, as far as a freshness check can
-     *  tell. A module whose own text or imports changed is analyzed again —
+     *  tell. A module whose own text or imports changed is checked again —
      *  its exports may well have come out the same, and if so everything that
-     *  imports it is still good. Inside an analysis run that is left to the
-     *  run, which is analyzing whatever is out of date already; a changed
+     *  imports it is still good. Inside a request that is left to the
+     *  request, which is checking whatever is out of date already; a changed
      *  module then reads as `undefined`, which no recorded export equals. */
     private currentExports(path: string, seen: Set<Analysis>): ModuleExports | undefined {
         const key = pathKey(path)
-        const module = this.run?.redo.has(key) ? undefined : this.modules.get(key)
+        const module = this.modules.get(key)
         if (module && module.analysis.source === this.readFile(path) && this.isFreshWalk(module.analysis, seen)) {
             return module.exports
         }
-        if (this.run) return undefined
-        if (module?.analysis.cyclic && this.settleCycleEdit(module.analysis)) return this.modules.get(key)?.exports
+        if (this.request) return undefined
         return this.exportsAt(path)
     }
+}
+
+/** The exports of each analysis's module, as its check left them. */
+const exportsByAnalysis = new WeakMap<Analysis, ModuleExports>()
+
+/** The modules a file imports, as written. */
+function importedSpecifiers(program: Program): string[] {
+    return program.body.statements.flatMap(s =>
+        s.type === "ImportStatement" || s.type === "ExportAllStatement" || (s.type === "ExportNamedStatement" && s.source)
+            ? [(s as { source: { value: string } }).source.value]
+            : [])
 }
 
 /** The type aliases a set of libraries defines, resolved. */

@@ -31,7 +31,7 @@ export function importItems(
     for (const file of projectFiles(config?.directory ?? dirname(from))) {
         if (samePath(file, from)) continue
         const exports = analyzer.listedExportsAt(file)
-        if (!exports || exports.partial) continue
+        if (!exports) continue
         const names = typePosition ? [...exports.types.keys()] : [...exports.values.keys()]
         const specifier = specifierFor(from, file, config)
         for (const name of names) {

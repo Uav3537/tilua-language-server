@@ -36,6 +36,8 @@ export function diagnostics(analysis: Analysis): Diagnostic[] {
             source: "tilua",
             code: "type",
             message: d.message,
+            // A change that answers it, offered as a quick fix (`quickFixes`).
+            ...(d.fix ? { data: { fix: d.fix } } : {}),
         })),
     ]
 
