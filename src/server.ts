@@ -6,7 +6,7 @@
  * thinking lives in `features/`; nothing here knows about tilua.
  */
 import {
-    createConnection, DiagnosticSeverity, ProposedFeatures, TextDocuments, TextDocumentSyncKind,
+    CodeActionKind, createConnection, DiagnosticSeverity, ProposedFeatures, TextDocuments, TextDocumentSyncKind,
     type Connection, type Diagnostic, type InitializeParams, type InitializeResult, type Position,
 } from "vscode-languageserver/node"
 import { TextDocument } from "vscode-languageserver-textdocument"
@@ -20,6 +20,7 @@ import { completion } from "./features/completion.js"
 import { signatureHelp } from "./features/signatureHelp.js"
 import { documentSymbols } from "./features/symbols.js"
 import { semanticTokens, semanticTokensLegend } from "./features/semanticTokens.js"
+import { quickFixes } from "./features/quickFixes.js"
 
 export interface ServerOptions extends AnalyzerOptions {}
 
@@ -57,6 +58,7 @@ export function createServer(connection: Connection, options: ServerOptions = {}
         capabilities: {
             textDocumentSync: TextDocumentSyncKind.Incremental,
             hoverProvider: true,
+            codeActionProvider: { codeActionKinds: [CodeActionKind.QuickFix] },
             definitionProvider: true,
             referencesProvider: true,
             documentHighlightProvider: true,
@@ -263,6 +265,10 @@ export function createServer(connection: Connection, options: ServerOptions = {}
     connection.onSignatureHelp(p => withDocument(
         p.textDocument.uri, d => signatureHelp(analyzer, d, p.position), null,
     ))
+
+    // The fixes ride on the diagnostics the editor hands back: nothing to
+    // analyze again.
+    connection.onCodeAction(p => quickFixes(p.textDocument.uri, p.context.diagnostics))
 
     documents.listen(connection)
     connection.listen()

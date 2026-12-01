@@ -16,6 +16,7 @@ import { signatureHelp } from "../src/features/signatureHelp.js"
 import { documentSymbols } from "../src/features/symbols.js"
 import { SymbolKind } from "vscode-languageserver"
 import { semanticTokens } from "../src/features/semanticTokens.js"
+import { quickFixes } from "../src/features/quickFixes.js"
 import type { Position } from "vscode-languageserver"
 
 import { readFileSync } from "node:fs"
@@ -666,6 +667,17 @@ function contains(name: string, haystack: readonly string[], needle: string): vo
         diagnostics(analyzer.get(open(`function f(): number {\n    return 1\n    print(2)\n    print(3)\n}\n`).document))
             .map(d => [d.message, d.severity, d.tags, d.range.start.line, d.range.end.line]),
         [["Unreachable code detected", 4, [1], 2, 3]])
+    {
+        // `if (pcall(f))` tests a result object, always truthy: the fix
+        // tests its `success`.
+        const { document } = open(`function f() {}\nif (pcall(f)) { print(1) }\n`)
+        const found = diagnostics(analyzer.get(document))
+        const actions = quickFixes(document.uri, found)
+        const edits = actions.flatMap(a => a.edit?.changes?.[document.uri] ?? [])
+        check("quick fix: a result object tested as it is gets '.success'",
+            [actions.map(a => a.title), TextDocument.applyEdits(document, edits)],
+            [["Test 'success'"], `function f() {}\nif (pcall(f).success) { print(1) }\n`])
+    }
 }
 
 // --- hover inside a destructuring pattern --------------------------------
@@ -1013,8 +1025,8 @@ print(later)
 }
 
 // --- import cycles -----------------------------------------------------
-// A cycle is broken by letting one side see the other unfinished; further
-// passes then fill in what that left as `any`.
+// A module reached again while its own check is still going on reads as its
+// declarations say: no side of a cycle is `any`, and none needs a second pass.
 {
     const { mkdtempSync, writeFileSync, mkdirSync, rmSync } = await import("node:fs")
     const { tmpdir } = await import("node:os")
@@ -1159,9 +1171,9 @@ print(fromC)
     check("edits: an alias the export only refers to reaches the importer",
         messages("user.tilua").some(m => m.includes("not assignable")), true)
 
-    // Both sides of a cycle are redone whenever one of them is (see `Run`);
-    // what matters is that it then settles, rather than going round again on
-    // every sweep because one side keeps seeing new exports from the other.
+    // What matters after an edit to a cycle is that it settles, rather than
+    // going round again on every sweep because one side keeps seeing new
+    // exports from the other.
     type("cycle/a.tilua", "return 1", "return 2")
     sweep()
     const settledA = edits.get(doc("cycle/a.tilua"))
