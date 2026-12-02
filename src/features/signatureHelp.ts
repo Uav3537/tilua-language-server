@@ -13,7 +13,7 @@ import type { Analyzer, Analysis } from "../analysis.js"
 import { containsPosition, pathAt, type Spanned } from "../ast-utils.js"
 import { signaturesOf, signatureLabel } from "./members.js"
 
-interface CallLike extends Spanned {
+export interface CallLike extends Spanned {
     type: "CallExpression" | "MethodCallExpression"
     arguments: Expression[]
 }
@@ -53,7 +53,16 @@ export function callSignaturesAt(
 ): { signatures: FunctionType[]; parameter: number; written: number; selfOffset: number } | undefined {
     const call = callAt(analysis.program, position)
     if (!call) return undefined
+    const found = callSignatures(analysis, call)
+    if (!found) return undefined
+    const { signatures, selfOffset } = found
+    const written = placeOf(analysis, call.arguments, activeArgument(call, position))
+    return { signatures, parameter: written + selfOffset, written, selfOffset }
+}
 
+/** Every overload a call may be of, and how many parameters `:` fills before
+ *  the written arguments (`self`). */
+export function callSignatures(analysis: Analysis, call: CallLike): { signatures: FunctionType[]; selfOffset: number } | undefined {
     const callee = call.type === "CallExpression"
         ? (call as unknown as { callee: Expression }).callee
         : (call as unknown as Expression)
@@ -68,8 +77,7 @@ export function callSignaturesAt(
 
     // `:` supplies `self`, so the first written argument is the second param.
     const selfOffset = call.type === "MethodCallExpression" ? 1 : 0
-    const written = activeArgument(call, position)
-    return { signatures, parameter: written + selfOffset, written, selfOffset }
+    return { signatures, selfOffset }
 }
 
 function helpAt(analysis: Analysis, position: Position): SignatureHelp | null {
@@ -124,6 +132,29 @@ function memberType(
         if (alias) return memberType(alias, name, analysis)
     }
     return undefined
+}
+
+/** The parameter the `index`th argument lands on: each argument before it
+ *  fills one, and a call returning several values (`() => ...[A, B]`), or a
+ *  spread tuple, one for each of them — `f(m(), |)` is past all of `m`'s. */
+export function placeOf(analysis: Analysis, args: readonly Expression[], index: number): number {
+    let at = 0
+    for (let i = 0; i < index && i < args.length; i++) at += widthOf(analysis, args[i])
+    return at + Math.max(0, index - args.length)
+}
+
+/** How many places an argument fills, when that is known; one otherwise. */
+export function widthOf(analysis: Analysis, arg: Expression): number {
+    const list = arg.type === "SpreadElement"
+        ? analysis.types.typeOf.get(arg.argument)
+        : analysis.types.packs.get(arg)
+    if (!list) return 1
+    const lengths = new Set<number>()
+    for (const member of list.kind === "union" ? list.types : [list]) {
+        if (member.kind !== "tuple" || member.rest || member.elements.some(e => e.kind === "spread")) return 1
+        lengths.add(member.elements.length)
+    }
+    return lengths.size === 1 ? [...lengths][0] : 1
 }
 
 /** Which argument the cursor is in — counted by which argument spans it, or

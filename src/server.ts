@@ -21,6 +21,7 @@ import { signatureHelp } from "./features/signatureHelp.js"
 import { documentSymbols } from "./features/symbols.js"
 import { semanticTokens, semanticTokensLegend } from "./features/semanticTokens.js"
 import { quickFixes } from "./features/quickFixes.js"
+import { inlayHints } from "./features/inlayHints.js"
 
 export interface ServerOptions extends AnalyzerOptions {}
 
@@ -73,6 +74,7 @@ export function createServer(connection: Connection, options: ServerOptions = {}
                 resolveProvider: false,
             },
             signatureHelpProvider: { triggerCharacters: ["(", ","], retriggerCharacters: [","] },
+            inlayHintProvider: true,
             // Colours from the parser, not from patterns: whether a word is a
             // keyword, a type or a name depends on where it stands.
             semanticTokensProvider: { legend: semanticTokensLegend, full: true },
@@ -264,6 +266,10 @@ export function createServer(connection: Connection, options: ServerOptions = {}
 
     connection.onSignatureHelp(p => withDocument(
         p.textDocument.uri, d => signatureHelp(analyzer, d, p.position), null,
+    ))
+
+    connection.languages.inlayHint.on(p => withDocument(
+        p.textDocument.uri, d => inlayHints(analyzer.get(d), p.range), [],
     ))
 
     // The fixes ride on the diagnostics the editor hands back: nothing to

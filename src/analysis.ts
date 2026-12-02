@@ -180,6 +180,9 @@ interface Request {
      *  for the request (`unkept`), never as the module. */
     readonly tainted: Set<string>
     readonly unkept: Map<string, ModuleExports>
+    /** Modules an import reached in the middle of another module's types,
+     *  started but not checked yet, by key (see `startModule`). */
+    readonly pending: Map<string, { path: string; exports: ModuleExports; finish: () => Analysis }>
 }
 
 // --------------------------------------------------------------------------
@@ -626,10 +629,16 @@ export class Analyzer {
      *  meets. A call made while one is going on is part of it. */
     private inRequest<T>(body: () => T): T {
         if (this.request) return body()
-        const request: Request = { latest: new Map(), cyclic: new Map(), building: new Map(), tainted: new Set(), unkept: new Map() }
+        const request: Request = {
+            latest: new Map(), cyclic: new Map(), building: new Map(), tainted: new Set(), unkept: new Map(), pending: new Map(),
+        }
         this.request = request
         try {
-            return body()
+            const result = body()
+            // A module started and never reached by the walk of imports: checked
+            // now, so that it is kept as its check finds it.
+            for (const [, pending] of request.pending) this.exportsOf(pending.path)
+            return result
         } finally {
             this.request = undefined
             this.settleCycles(request)
@@ -725,7 +734,17 @@ export class Analyzer {
      *  (a completion's speculative copy), so the checks that only produce
      *  them are skipped; nothing it leads to is kept either. */
     private analyzeModule(uri: string, version: number, source: string, quiet = false): Analysis {
-        return this.inRequest(() => {
+        return this.inRequest(() => this.startModule(uri, version, source, quiet).finish())
+    }
+
+    /** Set a module up without checking it: its exports can be read, as its
+     *  declarations say, until `finish` checks it. A module an import reaches
+     *  in the middle of another's types is only started: checking it there
+     *  would run its whole check while that module's own types are half
+     *  worked out, and keep what it found then — `unknown` wherever it read
+     *  one of them. It is checked when the walk of imports reaches it. */
+    private startModule(uri: string, version: number, source: string, quiet: boolean): { exports: ModuleExports; finish: () => Analysis } {
+        {
             const request = this.request!
             const path = pathOfUri(uri)
             const key = path ? pathKey(path) : undefined
@@ -766,7 +785,14 @@ export class Analyzer {
                         if (building.speculative && key) request.tainted.add(key)
                         exports = building.module.exports
                     } else {
-                        exports = this.exportsOf(target)
+                        // Asked for in the middle of this module's types: what
+                        // is there already, or the module started but not
+                        // checked, read as its declarations say until it is.
+                        exports = this.readyExports(target)
+                        if (exports === undefined) {
+                            exports = this.pendingExports(target)
+                            if (exports) inCycle.set(targetKey, target)
+                        }
                         if (key && request.tainted.has(targetKey)) request.tainted.add(key)
                     }
                     if (exports) imports.set(target, exports)
@@ -774,34 +800,37 @@ export class Analyzer {
                     return exports
                 },
             })
-            if (key) request.building.set(key, { module: typed, speculative: quiet })
-            try {
-                // What it imports first — any order is right for the types; this
-                // one has each import read what its check found, not what its
-                // declarations say.
-                if (path) {
-                    const specifiers = [
-                        ...importedSpecifiers(program),
-                        ...importExpressions(program).flatMap(e => (e.source.type === "StringLiteral" ? [e.source.value] : [])),
-                    ]
-                    for (const specifier of specifiers) {
-                        const { target } = this.importTarget(path, specifier)
-                        if (target && !request.building.has(pathKey(target))) this.exportsOf(target)
+            const finish = (): Analysis => {
+                if (key) request.building.set(key, { module: typed, speculative: quiet })
+                try {
+                    // What it imports first — any order is right for the types; this
+                    // one has each import read what its check found, not what its
+                    // declarations say.
+                    if (path) {
+                        const specifiers = [
+                            ...importedSpecifiers(program),
+                            ...importExpressions(program).flatMap(e => (e.source.type === "StringLiteral" ? [e.source.value] : [])),
+                        ]
+                        for (const specifier of specifiers) {
+                            const { target } = this.importTarget(path, specifier)
+                            if (target && !request.building.has(pathKey(target))) this.exportsOf(target)
+                        }
                     }
+                    const types = typed.check()
+                    const analysis: Analysis = {
+                        uri, version, source, program, parseErrors: errors, directives, scopes, types,
+                        dependencies, imports, closure, cyclic: false, project: context.project,
+                    }
+                    exportsByAnalysis.set(analysis, typed.exports)
+                    if (key) request.latest.set(key, analysis)
+                    if (inCycle.size) request.cyclic.set(analysis, inCycle)
+                    return analysis
+                } finally {
+                    if (key) request.building.delete(key)
                 }
-                const types = typed.check()
-                const analysis: Analysis = {
-                    uri, version, source, program, parseErrors: errors, directives, scopes, types,
-                    dependencies, imports, closure, cyclic: false, project: context.project,
-                }
-                exportsByAnalysis.set(analysis, typed.exports)
-                if (key) request.latest.set(key, analysis)
-                if (inCycle.size) request.cyclic.set(analysis, inCycle)
-                return analysis
-            } finally {
-                if (key) request.building.delete(key)
             }
-        })
+            return { exports: typed.exports, finish }
+        }
     }
 
     /** What the module at `path` exports, checking it if it has to be. */
@@ -810,6 +839,23 @@ export class Analyzer {
         const request = this.request
         const building = request?.building.get(key)
         if (building) return building.module.exports
+        const pending = request?.pending.get(key)
+        if (pending) {
+            request!.pending.delete(key)
+            return this.keep(path, pending.finish())
+        }
+        const ready = this.readyExports(path)
+        if (ready) return ready
+        const source = this.readFile(path)
+        if (source === undefined) return undefined
+        return this.inRequest(() => this.keep(path, this.analyzeModule(uriOfPath(path), -1, source)))
+    }
+
+    /** What the module at `path` exports without checking it: as kept, or as
+     *  the open document's analysis has it. `undefined` when it needs a check. */
+    private readyExports(path: string): ModuleExports | undefined {
+        const key = pathKey(path)
+        const request = this.request
         const source = this.readFile(path)
         if (source === undefined) return undefined
         const cached = this.modules.get(key)
@@ -818,10 +864,23 @@ export class Analyzer {
         }
         const unkept = request?.unkept.get(key)
         if (unkept) return unkept
-        return this.inRequest(() => {
-            const analysis = this.asDocument(path, source) ?? this.analyzeModule(uriOfPath(path), -1, source)
-            return this.keep(path, analysis)
-        })
+        const document = this.asDocument(path, source)
+        return document ? this.inRequest(() => this.keep(path, document)) : undefined
+    }
+
+    /** The module at `path` started for this request and not checked yet
+     *  (`startModule`): checked when the walk of imports reaches it, or at the
+     *  end of the request. */
+    private pendingExports(path: string): ModuleExports | undefined {
+        const request = this.request!
+        const key = pathKey(path)
+        const pending = request.pending.get(key)
+        if (pending) return pending.exports
+        const source = this.readFile(path)
+        if (source === undefined) return undefined
+        const started = this.startModule(uriOfPath(path), -1, source, false)
+        request.pending.set(key, { path, ...started })
+        return started.exports
     }
 
     /** Keep `analysis` as the module at `path`, and hand back its exports —
