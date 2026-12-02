@@ -17,6 +17,7 @@ import { documentSymbols } from "../src/features/symbols.js"
 import { SymbolKind } from "vscode-languageserver"
 import { semanticTokens } from "../src/features/semanticTokens.js"
 import { quickFixes } from "../src/features/quickFixes.js"
+import { inlayHints } from "../src/features/inlayHints.js"
 import type { Position } from "vscode-languageserver"
 
 import { readFileSync } from "node:fs"
@@ -1069,6 +1070,27 @@ print(fromC)
         "deep/main.tilua": `import { doubled } from "./b"\nconst wrong: string = doubled\nprint(wrong)\n`,
         "deep/b.tilua": `import { derived } from "./c"\nexport const base = 1\nexport const doubled = derived\n`,
         "deep/c.tilua": `import { base } from "./b"\nexport const derived = base\n`,
+        // `main` is read part way through by `menu`, which has `main` name
+        // `Keys`: `stats` is reached in the middle of `main`'s types, and is
+        // not checked there, where `skills` would read `main` half done.
+        "nested/main.tilua": [
+            `import { Start } from "./menu"`,
+            `import { Keys } from "./stats"`,
+            `export type State = { [K in Keys]: { kind: K, ok: boolean } }[Keys]`,
+            `export const states: { [string]: { kind: "menu" } | State } = {}`,
+            `export function get(name: string) {`,
+            `    const st = states[name]`,
+            `    if (not st or st.kind == "menu") return nil`,
+            `    return st.ok`,
+            `}`,
+            `const wrong: number = states["x"]`,
+            `Start()`,
+            ``,
+        ].join("\n"),
+        "nested/menu.tilua": `import { states } from "./main"\nexport function Start() {}\n`,
+        "nested/stats.tilua": `import { Configs } from "./controller"\nexport type Keys = keyof typeof Configs\n`,
+        "nested/controller.tilua": `import { make } from "./skills"\nexport const Configs = { A: make(), B: make() }\n`,
+        "nested/skills.tilua": `import { get } from "./main"\nexport function make() { return get("a") }\n`,
     }
     for (const [path, text] of Object.entries(files)) {
         mkdirSync(dirname(join(root, path)), { recursive: true })
@@ -1107,6 +1129,9 @@ print(fromC)
     }
     check("cycles: a cycle the opened file is not part of", messagesOf(fresh(), "deep/main.tilua"),
         ["Type '1' is not assignable to 'string'"])
+    check("cycles: a module an import reaches in the middle of another's types is checked after it",
+        messagesOf(fresh(), "nested/main.tilua"),
+        [`Type '{ kind: "menu" } | { kind: "A", ok: boolean } | { kind: "B", ok: boolean }' is not assignable to 'number'`])
 
     rmSync(root, { recursive: true, force: true })
 }
@@ -1479,6 +1504,29 @@ print(fromC)
     const help = signatureHelp(analyzer, document, cursor)
     check("signature help: label", help?.signatures[0]?.label, "(a: number, b: string) => number")
     check("signature help: active parameter", help?.activeParameter, 1)
+}
+{
+    // A call returning several values fills a parameter with each of them:
+    // the argument after it lands past all of them.
+    const { document, cursor } = open(
+        `function m(): ...[number, number, number] { return ...[1, 2, 3] }\n`
+        + `function f(a: number, b: number, c: number, s: string) {}\nf(m(), ‸)\n`,
+    )
+    const help = signatureHelp(analyzer, document, cursor)
+    check("signature help: after several values, the parameter they leave",
+        help?.signatures[0]?.parameters?.[help.activeParameter ?? 0]?.label, "s: string")
+}
+{
+    // The parameters a call returning several values fills, named in front
+    // of it; a call returning one value is left alone.
+    const { document } = open(
+        `function m(): ...[number, number] { return ...[1, 2] }\n`
+        + `function one(): number { return 1 }\n`
+        + `function f(a: number, b: number, s: string) {}\nf(m(), "x")\nf(one(), 2, "x")\nprint(m())\n`,
+    )
+    const hints = inlayHints(analyzer.get(document))
+    check("inlay hints: the parameters several values fill",
+        hints.map(h => [h.position.line, h.position.character, h.label]), [[3, 2, "a, b:"]])
 }
 {
     const { document, cursor } = open(`const part = Instance.new("Part")\npart:IsA(‸)\n`)
