@@ -127,12 +127,12 @@ draw the buttons is still a proposed one.
 <!-- compatibility:start -->
 ## Compatibility
 
-`@tilua/language-server@11.0.0` works with these tilua packages. *Released with* is the
+`@tilua/language-server@12.0.0` works with these tilua packages. *Released with* is the
 version it was built and tested against.
 
 | Package | Range | Released with | |
 | --- | --- | --- | --- |
-| `@tilua/parser` | `^11.0.0` | 11.0.0 | dependency |
+| `@tilua/parser` | `^12.0.0` | 12.0.0 | dependency |
 <!-- compatibility:end -->
 
 ## Development
