@@ -145,7 +145,7 @@ export function createServer(connection: Connection, options: ServerOptions = {}
             code: "no-config",
             message: "No tilua.config.json applies to this file, so no types are loaded — not even `print`. "
                 + "Add one to this folder or a folder above: "
-                + "{ \"types\": [], \"paths\": {}, \"sourceMap\": null }, "
+                + "{ \"types\": [], \"paths\": {} }, "
                 + "listing in `types` the type libraries the project has installed.",
         }]
     }

@@ -22,13 +22,12 @@ import { dirname, resolve } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import {
     parse, parseWithRecovery, analyzeScopes, analyzeTypes, analyzeModule as analyzeModuleTypes, getBinding, classesOf, exportsFingerprint,
-    findConfig, resolveTypeLibraries, moduleCandidates, importExpressions, sourceMapTypes, sourceMapOf, outputPathOf, type TypedModule,
+    findConfig, resolveTypeLibraries, moduleCandidates, importExpressions, libraryDeclarations, type TypedModule,
     type Program, type ScopeAnalysis, type TypeAnalysis, type ParseError, type ModuleExports,
     type Binding, type Identifier, type Type, type TiluaConfig, type ConfigProblem, type ProjectHost,
-    type SourceMapTypes, type Directives,
+    type LibraryDeclarations, type Directives,
 } from "@tilua/parser"
 import type { TextDocument } from "vscode-languageserver-textdocument"
-import { membersOf } from "./features/members.js"
 
 export interface Analysis {
     readonly uri: string
@@ -200,10 +199,12 @@ interface Module {
 /** Everything a folder's files are analyzed with. */
 interface Context {
     readonly project: Project
-    /** The type libraries, then the sourcemap's tree. */
+    /** The type libraries, then what they declare for the project (Roblox's
+     *  instance tree). */
     readonly libs: readonly Program[]
     readonly globals: readonly string[]
-    readonly sourceMap?: SourceMapTypes
+    /** What the libraries declare for the project, a file's own included. */
+    readonly declared?: LibraryDeclarations
     /** The classes the libraries declare. */
     readonly libraryClasses: ReadonlySet<string>
     /** Every file read to build this, with what it held. */
@@ -229,8 +230,6 @@ export class Analyzer {
     private readonly contexts = new Map<string, Context>()
     /** Parsed type libraries, by path — reparsed only when the text changes. */
     private readonly libraries = new Map<string, { source: string; program?: Program; problem?: ConfigProblem }>()
-    /** Sourcemaps turned into types, by path, with what they were built from. */
-    private readonly sourceMaps = new Map<string, { text: string; libraries: string; result: ReturnType<typeof sourceMapTypes> }>()
     /** The request in progress, if any. */
     private request: Request | undefined
 
@@ -518,24 +517,16 @@ export class Analyzer {
             if (program) libs.push(program)
         }
 
-        // The instance tree: the sourcemap or Rojo project the config names,
-        // or the `default.project.json` beside it. One found by itself is
-        // only read where there are instances to type — a library declares
-        // `Instance` — and what is wrong with it is no one's to fix.
-        let sourceMap: SourceMapTypes | undefined
-        const tree = sourceMapOf(config, host)
-        if (tree && "problem" in tree) {
-            if (tree.named) problems.push({ file: config.path, message: tree.problem, ...optionPosition(config, "sourceMap") })
-        } else if (tree && (tree.named || globalsOf(libs).includes("game"))) {
-            const result = this.sourceMap(tree.path, tree.text, libs, libraries.files)
-            if (result.problem && tree.named) problems.push({ file: tree.path, message: result.problem, line: 1, column: 1 })
-            sourceMap = result.types
-            if (sourceMap) libs.push(sourceMap.program)
-        }
+        // What the libraries declare for the project — Roblox's instance tree,
+        // read off the sourcemap or Rojo project. Everything it reads goes
+        // through `host`, so a change to any of it is noticed.
+        const declared = libraryDeclarations(config, libraries, libs, host)
+        problems.push(...declared.problems)
+        libs.push(...declared.programs)
 
         return {
             project: { config, fixed: false, problems },
-            libs, globals: globalsOf(libs), libraryClasses: classesOf(libs), sourceMap, reads, listings,
+            libs, globals: globalsOf(libs), libraryClasses: classesOf(libs), declared, reads, listings,
         }
     }
 
@@ -559,30 +550,6 @@ export class Analyzer {
         }
         if (entry.problem) problems.push(entry.problem)
         return entry.program
-    }
-
-    /** A sourcemap's types, rebuilt only when it or the libraries change. */
-    private sourceMap(path: string, text: string, libs: readonly Program[], files: readonly string[]): ReturnType<typeof sourceMapTypes> {
-        const key = pathKey(path)
-        const libraries = files.join("\n")
-        const cached = this.sourceMaps.get(key)
-        if (cached && cached.text === text && cached.libraries === libraries) return cached.result
-
-        const aliases = aliasesOf(libs)
-        const members = new Map<string, ReadonlySet<string>>()
-        const result = sourceMapTypes(text, path, {
-            classes: new Set(aliases.keys()),
-            membersOf: className => {
-                let names = members.get(className)
-                if (!names) {
-                    names = new Set(membersOf(aliases.get(className), aliases).map(member => member.name))
-                    members.set(className, names)
-                }
-                return names
-            },
-        })
-        this.sourceMaps.set(key, { text, libraries, result })
-        return result
     }
 
     /** Does every folder still hold the names it did? */
@@ -687,12 +654,11 @@ export class Analyzer {
      *  definitions and global names it sees, and how undeclared names count. */
     private setupFor(path: string | undefined) {
         const context = this.contextFor(path)
-        // A file the sourcemap maps has its own `script`. The sourcemap lists
-        // what Rojo syncs: the file this one compiles to.
+        // What only this file sees: its own `script`, where the tree maps it.
         const config = context.project.config
-        const script = path ? context.sourceMap?.scriptFor(config ? outputPathOf(config, path) : path) : undefined
-        const libs = script ? [...context.libs, script] : context.libs
-        const globals = script ? [...context.globals, "script"] : context.globals
+        const own = path ? context.declared?.fileDeclarations(path) ?? [] : []
+        const libs = own.length ? [...context.libs, ...own] : context.libs
+        const globals = own.length ? [...context.globals, ...globalsOf(own)] : context.globals
         // Lua's standard library is always there, so a name nothing declares
         // is an error — unless the project left it out (`noLib`) and named no
         // library either: then `print` itself is undeclared.
@@ -981,12 +947,6 @@ function importedSpecifiers(program: Program): string[] {
         s.type === "ImportStatement" || s.type === "ExportAllStatement" || (s.type === "ExportNamedStatement" && s.source)
             ? [(s as { source: { value: string } }).source.value]
             : [])
-}
-
-/** The type aliases a set of libraries defines, resolved. */
-function aliasesOf(libs: readonly Program[]): ReadonlyMap<string, Type> {
-    const empty = parse("")
-    return analyzeTypes(empty, analyzeScopes(empty, {}), { libs, diagnostics: false }).aliases
 }
 
 /** Where an option is written in a config, to point a problem at it. */

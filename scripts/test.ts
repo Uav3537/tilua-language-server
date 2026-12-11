@@ -1296,7 +1296,7 @@ print(fromC)
     // The type libraries, installed the way a project would have them.
     for (const name of ["roblox"]) {
         const installed = fileURLToPath(new URL(`../node_modules/@tilua-types/${name}/`, import.meta.url))
-        for (const file of ["package.json", "index.d.tilua"]) {
+        for (const file of ["package.json", "index.d.tilua", "declarations.mjs"]) {
             put(`node_modules/@tilua-types/${name}/${file}`, readFileSync(join(installed, file), "utf8"))
         }
     }
@@ -1311,10 +1311,10 @@ print(fromC)
             ] },
         ],
     }))
-    put("game/lite/tilua.config.json", JSON.stringify({ types: ["luau"], paths: {}, sourceMap: null }))
+    put("game/lite/tilua.config.json", JSON.stringify({ types: ["luau"], paths: {} }))
     put("dup/tilua.config.json", "{}")
     put("dup/tilua.config.jsonc", "{}")
-    put("missing/tilua.config.json", JSON.stringify({ types: ["nope"], paths: {}, sourceMap: null }))
+    put("missing/tilua.config.json", JSON.stringify({ types: ["nope"], paths: {} }))
 
     const projects = new Analyzer()
     const openFile = (path: string, text: string): TextDocument => {
