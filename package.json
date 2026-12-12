@@ -1,6 +1,6 @@
 {
   "name": "@tilua/language-server",
-  "version": "13.0.1",
+  "version": "13.0.2",
   "description": "Language server for tilua (LSP), built on @tilua/parser",
   "main": "./dist/index.js",
   "module": "./dist/index.js",
@@ -34,7 +34,7 @@
   "license": "ISC",
   "type": "module",
   "devDependencies": {
-    "@tilua-types/roblox": "^13.0.1",
+    "@tilua-types/roblox": "^13.1.0",
     "@types/node": "^22.20.2",
     "tsup": "^8.5.1",
     "tsx": "^4.23.13",
