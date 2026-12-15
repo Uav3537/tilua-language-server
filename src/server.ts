@@ -157,8 +157,11 @@ export function createServer(connection: Connection, options: ServerOptions = {}
     // Typing is a change per keystroke, and a sweep over every open file costs
     // far more than the gap between two of them — so the sweep waits until the
     // typing stops. Diagnostics a keystroke old are worth nothing anyway: the
-    // line is still half-written. Everything else (opening a file, a change on
-    // disk) is a single event and runs at once.
+    // line is still half-written. Opening a file is a single event and runs at
+    // once. A change on disk comes in bursts — a build writes its outputs, a
+    // sync writes the sourcemap again as Studio moves — and in a big project
+    // the sourcemap alone has every module checked again, seconds of work: so
+    // a burst waits for its last write too.
     let pending: NodeJS.Timeout | undefined
     const publishSoon = (): void => {
         if (pending) clearTimeout(pending)
@@ -176,7 +179,7 @@ export function createServer(connection: Connection, options: ServerOptions = {}
     documents.onDidOpen(publishNow)
     documents.onDidChangeContent(publishSoon)
     // A module, config, type library or sourcemap changed outside the editor.
-    connection.onDidChangeWatchedFiles(publishNow)
+    connection.onDidChangeWatchedFiles(publishSoon)
     documents.onDidClose(e => {
         analyzer.forget(e.document.uri)
         void connection.sendDiagnostics({ uri: e.document.uri, diagnostics: [] })

@@ -23,6 +23,7 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 import {
     parse, parseWithRecovery, analyzeScopes, analyzeTypes, analyzeModule as analyzeModuleTypes, getBinding, classesOf, exportsFingerprint,
     findConfig, resolveTypeLibraries, moduleCandidates, importExpressions, libraryDeclarations, type TypedModule,
+    isModuleLibrary, libraryModuleIndex, libraryImportHints,
     type Program, type ScopeAnalysis, type TypeAnalysis, type ParseError, type ModuleExports,
     type Binding, type Identifier, type Type, type TiluaConfig, type ConfigProblem, type ProjectHost,
     type LibraryDeclarations, type Directives,
@@ -65,6 +66,12 @@ export interface Project {
     readonly fixed: boolean
     /** What is wrong with the config, a type library it names, or its sourcemap. */
     readonly problems: readonly ConfigProblem[]
+    /** The module libraries, by each name an import gives them, as their
+     *  index in the libraries — `"zod"` and `"@tilua-types/zod"`. */
+    readonly libraryModules?: ReadonlyMap<string, number>
+    /** Each value a module library exports, with the name to import it
+     *  from: `z` → `"zod"`. */
+    readonly libraryExports?: ReadonlyMap<string, string>
 }
 
 export interface AnalyzerOptions {
@@ -81,15 +88,31 @@ export interface AnalyzerOptions {
 /** How a listing of a folder's files is keyed, apart from its folders'. */
 const FILES = "\0files:"
 
-/** Names a file may use undeclared: whatever the definitions declare. */
+/** Names a file may use undeclared: whatever the definitions declare — but a
+ *  module library's, which a file imports. */
 function globalsOf(libs: readonly Program[]): string[] {
     const names = new Set<string>()
     for (const lib of libs) {
+        if (isModuleLibrary(lib)) continue
         for (const statement of lib.body.statements) {
             if (statement.type === "DeclareStatement") names.add(statement.name)
         }
     }
     return [...names]
+}
+
+/** Every type library installed under `@tilua-types`, from `directory` up, by
+ *  its full name: those that are modules are loaded, to be imported. */
+function installedOwnLibraries(directory: string, host: ProjectHost): string[] {
+    const names = new Set<string>()
+    let at = resolve(directory)
+    for (;;) {
+        for (const name of host.readDirectory?.(resolve(at, "node_modules", "@tilua-types")) ?? []) names.add(`@tilua-types/${name}`)
+        const parent = dirname(at)
+        if (parent === at) break
+        at = parent
+    }
+    return [...names].sort()
 }
 
 /** The binding a node names, whether it *uses* the binding or *declares* it.
@@ -228,6 +251,9 @@ export class Analyzer {
     private readonly modules = new Map<string, Module>()
     /** Project contexts, by folder. */
     private readonly contexts = new Map<string, Context>()
+    /** The latest context built for each config, by its path key: what the
+     *  other folders under that config share. */
+    private readonly projects = new Map<string, Context>()
     /** Parsed type libraries, by path — reparsed only when the text changes. */
     private readonly libraries = new Map<string, { source: string; program?: Program; problem?: ConfigProblem }>()
     /** The request in progress, if any. */
@@ -509,7 +535,37 @@ export class Analyzer {
         const config = lookup.config
         if (!config) return { ...NO_PROJECT, project: { fixed: false, problems }, reads, listings }
 
-        const libraries = resolveTypeLibraries(config, host)
+        // Every folder under one config is the same project: built once and
+        // shared, not once a folder. Each build parses the project's
+        // declarations (Roblox's instance tree) anew, so a project of thirty
+        // folders held thirty copies of them — most of the server's memory.
+        const configKey = pathKey(config.path)
+        const shared = this.projects.get(configKey)
+        if (shared && this.unchanged(shared.reads) && this.sameListings(shared.listings)) {
+            return {
+                ...shared,
+                reads: new Map([...reads, ...shared.reads]),
+                listings: new Map([...listings, ...shared.listings]),
+            }
+        }
+        const built = this.buildProject(config, problems, host, reads, listings)
+        this.projects.set(configKey, built)
+        return built
+    }
+
+    /** The project of `config`: its type libraries and what they declare.
+     *  `reads` and `listings` already hold what finding the config read. */
+    private buildProject(
+        config: TiluaConfig,
+        problems: ConfigProblem[],
+        host: ProjectHost,
+        reads: ReadonlyMap<string, string | undefined>,
+        listings: ReadonlyMap<string, string | undefined>,
+    ): Context {
+
+        // The module libraries installed under `@tilua-types` are there to
+        // import, as are those the project's package.json depends on.
+        const libraries = resolveTypeLibraries(config, host, installedOwnLibraries(config.directory, host))
         problems.push(...libraries.problems)
         const libs: Program[] = []
         for (const file of libraries.files) {
@@ -522,11 +578,16 @@ export class Analyzer {
         // through `host`, so a change to any of it is noticed.
         const declared = libraryDeclarations(config, libraries, libs, host)
         problems.push(...declared.problems)
-        libs.push(...declared.programs)
+        // A new array: the one the libraries were handed stays as it was.
+        const all = [...libs, ...declared.programs]
 
         return {
-            project: { config, fixed: false, problems },
-            libs, globals: globalsOf(libs), libraryClasses: classesOf(libs), declared, reads, listings,
+            project: {
+                config, fixed: false, problems,
+                libraryModules: libraryModuleIndex(libraries),
+                libraryExports: libraryImportHints(libraries, all),
+            },
+            libs: all, globals: globalsOf(all), libraryClasses: classesOf(all), declared, reads, listings,
         }
     }
 
@@ -664,7 +725,9 @@ export class Analyzer {
         // library either: then `print` itself is undeclared.
         const noLib = config?.noLib ?? false
         const reportUndeclared = context.libs.length > 0 || !noLib
-        return { context, libs, globals, noLib, reportUndeclared }
+        const libraryModules = context.project.libraryModules
+        const libraryExports = context.project.libraryExports
+        return { context, libs, globals, noLib, reportUndeclared, libraryModules, libraryExports }
     }
 
     /** The scopes of `source` alone, without its types: names in scope are
@@ -674,9 +737,9 @@ export class Analyzer {
     scopesOnly(uri: string, source: string): { analysis: Analysis; known: ReadonlyMap<string, Type> } | undefined {
         const last = this.cache.get(uri)
         if (!last) return undefined
-        const { globals, noLib, reportUndeclared } = this.setupFor(pathOfUri(uri))
+        const { globals, noLib, reportUndeclared, libraryExports } = this.setupFor(pathOfUri(uri))
         const { program, errors, directives } = parseWithRecovery(source)
-        const scopes = analyzeScopes(program, { builtinGlobals: [...globals], reportUndeclared, noLib })
+        const scopes = analyzeScopes(program, { builtinGlobals: [...globals], reportUndeclared, noLib, libraryExports })
         // The types of the last full analysis, by name: a keystroke behind,
         // which is right for every name the keystroke did not declare.
         const known = new Map<string, Type>()
@@ -714,10 +777,10 @@ export class Analyzer {
             const request = this.request!
             const path = pathOfUri(uri)
             const key = path ? pathKey(path) : undefined
-            const { context, libs, globals, noLib, reportUndeclared } = this.setupFor(path)
+            const { context, libs, globals, noLib, reportUndeclared, libraryModules, libraryExports } = this.setupFor(path)
 
             const { program, errors, directives } = parseWithRecovery(source)
-            const scopes = analyzeScopes(program, { builtinGlobals: [...globals], reportUndeclared, noLib })
+            const scopes = analyzeScopes(program, { builtinGlobals: [...globals], reportUndeclared, noLib, libraryExports })
             const dependencies = new Map(context.reads)
             const imports = new Map<string, ModuleExports>()
             const closure = new Map(context.reads)
@@ -726,6 +789,7 @@ export class Analyzer {
             const typed = analyzeModuleTypes(program, scopes, {
                 libs,
                 noLib,
+                libraryModules,
                 diagnostics: !quiet,
                 reportUnknownTypes: reportUndeclared,
                 resolveModule: specifier => {
@@ -862,7 +926,13 @@ export class Analyzer {
         }
         const cached = this.modules.get(key)
         const fingerprint = exportsFingerprint(exports, this.contextFor(path).libraryClasses)
-        if (fingerprint !== undefined && cached?.fingerprint === fingerprint) exports = cached.exports
+        // Only within the same project: a project anew (a sourcemap or type
+        // library changed) has every module checked again anyway, and the old
+        // exports' types would hold on to the old project's whole check — every
+        // module's, each time, until the server ran out of memory.
+        if (fingerprint !== undefined && cached?.fingerprint === fingerprint && cached.analysis.project === analysis.project) {
+            exports = cached.exports
+        }
         this.modules.set(key, { analysis, exports, fingerprint })
         return exports
     }

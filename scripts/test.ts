@@ -1854,6 +1854,56 @@ print(fromC)
         references(analyzer.get(onUse.document), onUse.cursor, true).map(r => r.range.start.line), [2])
 }
 
+
+// A module library: installed, imported by name, offered and fixed by import.
+{
+    const { mkdtempSync, writeFileSync, mkdirSync } = await import("node:fs")
+    const { tmpdir } = await import("node:os")
+    const { dirname, join } = await import("node:path")
+    const { pathToFileURL } = await import("node:url")
+    const root = mkdtempSync(join(tmpdir(), "tilua-library-module-"))
+    const put = (path: string, text: string): void => {
+        mkdirSync(dirname(join(root, path)), { recursive: true })
+        writeFileSync(join(root, path), text)
+    }
+    put("node_modules/@tilua-types/kit/package.json", JSON.stringify({ name: "@tilua-types/kit" }))
+    put("node_modules/@tilua-types/kit/index.d.tilua", [
+        "export type kit.Box = { n: number }",
+        "export declare kit: { make: (n: number) => kit.Box }",
+    ].join("\n"))
+    put("tilua.config.json", JSON.stringify({ types: [] }))
+    const projects = new Analyzer()
+    const openFile = (path: string, text: string): TextDocument => {
+        put(path, text)
+        return TextDocument.create(pathToFileURL(join(root, path)).href, "tilua", 1, text)
+    }
+
+    const good = openFile("good.tilua", `import { kit as k } from "kit"\nconst b: k.Box = k.make(1)\nconst n: number = b.n\n`)
+    check("library module: imported, renamed, typed", diagnostics(projects.get(good)).map(d => d.message), [])
+
+    const bad = openFile("bad.tilua", `print(1)\nconst b = kit.make(1)\n`)
+    const found = diagnostics(projects.get(bad))
+    const actions = quickFixes(bad.uri, found)
+    const edits = actions.flatMap(a => a.edit?.changes?.[bad.uri] ?? [])
+    check("library module: not imported, the fix imports it",
+        [found.map(d => d.message), actions.map(a => a.title), TextDocument.applyEdits(bad, edits)],
+        [[`Cannot find name 'kit' — import { kit } from "kit"`], [`Import kit from "kit"`],
+            `import { kit } from "kit"\n\nprint(1)\nconst b = kit.make(1)\n`])
+
+    const typed = openFile("typed.tilua", `import { kit as k } from "kit"\nconst b: kit.Box = k.make(1)\n`)
+    const typedFound = diagnostics(projects.get(typed))
+    const typedEdits = quickFixes(typed.uri, typedFound).flatMap(a => a.edit?.changes?.[typed.uri] ?? [])
+    check("library module: its type without the import, the fix joins the import there",
+        [typedFound.map(d => d.message), TextDocument.applyEdits(typed, typedEdits)],
+        [[`Cannot find name 'kit.Box' — import { kit } from "kit"`], `import { kit as k, kit } from "kit"\nconst b: kit.Box = k.make(1)\n`])
+
+    const offered = openFile("offered.tilua", `ki`)
+    const items = completion(projects, offered, { line: 0, character: 2 })
+    const item = (Array.isArray(items) ? items : items?.items ?? []).find(i => i.label === "kit")
+    check("library module: completed with its import", [item?.detail, item?.additionalTextEdits?.[0]?.newText],
+        [`import { kit } from "kit"`, `import { kit } from "kit"\n\n`])
+}
+
 for (const failure of failures) console.log(`FAIL ${failure}`)
 console.log(`\n${passed} passed, ${failures.length} failed`)
 process.exit(failures.length ? 1 : 0)

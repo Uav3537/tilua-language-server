@@ -3,6 +3,18 @@ import { DiagnosticSeverity, DiagnosticTag, type Diagnostic } from "vscode-langu
 import { applyDirectives, UNUSED_EXPECT_ERROR, UNUSED_EXPECT_WARNING, type Directive } from "@tilua/parser"
 import type { Analysis } from "../analysis.js"
 import { toRange, toPosition } from "../ast-utils.js"
+import { libraryImportEdit } from "./autoImport.js"
+
+/** A name a module library has, used where nothing imports it: the analysis
+ *  says where to import it from, which the fix writes. */
+const LIBRARY_HINT = /— import \{ ([\w$]+) \} from "([^"]+)"$/
+
+function importFix(analysis: Analysis, message: string): { data: { fix: { title: string; edit: ReturnType<typeof libraryImportEdit> } } } | {} {
+    const match = LIBRARY_HINT.exec(message)
+    if (!match) return {}
+    const [, name, specifier] = match
+    return { data: { fix: { title: `Import ${name} from "${specifier}"`, edit: libraryImportEdit(analysis, name, specifier) } } }
+}
 
 export function diagnostics(analysis: Analysis): Diagnostic[] {
     const out: Diagnostic[] = []
@@ -29,6 +41,7 @@ export function diagnostics(analysis: Analysis): Diagnostic[] {
             source: "tilua",
             code: d.kind,
             message: d.message,
+            ...importFix(analysis, d.message),
         })),
         ...analysis.types.diagnostics.map(d => ({
             range: toRange(d.node),
@@ -37,7 +50,7 @@ export function diagnostics(analysis: Analysis): Diagnostic[] {
             code: "type",
             message: d.message,
             // A change that answers it, offered as a quick fix (`quickFixes`).
-            ...(d.fix ? { data: { fix: d.fix } } : {}),
+            ...(d.fix ? { data: { fix: d.fix } } : importFix(analysis, d.message)),
         })),
     ]
 

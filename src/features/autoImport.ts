@@ -4,6 +4,7 @@
  * - a name another file of the project exports adds
  *   `import { name } from "./path"` (or joins an import of that file already
  *   there);
+ * - a value a module library exports adds `import { z } from "zod"`;
  * - a Roblox service adds `const Players = game:GetService("Players")`.
  *
  * The inserted line is an `additionalTextEdits` of the item, so nothing
@@ -57,6 +58,40 @@ export function importItems(
     return items
 }
 
+/** The values the project's module libraries export, as completions that
+ *  import them: `z` writes `import { z } from "zod"`. */
+export function libraryItems(analysis: Analysis, taken: ReadonlySet<string>): CompletionItem[] {
+    const items: CompletionItem[] = []
+    for (const [name, specifier] of analysis.project.libraryExports ?? []) {
+        if (taken.has(name)) continue
+        items.push({
+            label: name,
+            kind: CompletionItemKind.Module,
+            labelDetails: { description: specifier },
+            detail: `import { ${name} } from "${specifier}"`,
+            sortText: `4${name} ${specifier}`,
+            additionalTextEdits: [libraryImportEdit(analysis, name, specifier)],
+        })
+    }
+    return items
+}
+
+/** The edit that imports `name` from the module library `specifier`: into an
+ *  import of that library already there, or on a line of its own. */
+export function libraryImportEdit(analysis: Analysis, name: string, specifier: string): TextEdit {
+    const modules = analysis.project.libraryModules
+    const library = modules?.get(specifier)
+    const existing = analysis.program.body.statements.find((s): s is ImportStatement =>
+        s.type === "ImportStatement" && !s.namespaceImport && !s.isTypeOnly &&
+        (s.source.value === specifier || (library !== undefined && modules?.get(s.source.value) === library)))
+    const last = existing?.specifiers[existing.specifiers.length - 1]
+    if (last) {
+        const at = endOf(last)
+        return { range: { start: at, end: at }, newText: `, ${name}` }
+    }
+    return newImportLine(analysis.program.body.statements, `import { ${name} } from "${specifier}"`)
+}
+
 /** Roblox's services, as completions that declare them. */
 export function serviceItems(analysis: Analysis, taken: ReadonlySet<string>): CompletionItem[] {
     const services = analysis.types.aliases.get("Services")
@@ -107,8 +142,12 @@ function importEdit(
         }
     }
 
-    // A new line after the last import, or before the first statement.
-    const line = `import { ${name} } from "${specifier}"`
+    return newImportLine(statements, `import { ${name} } from "${specifier}"`)
+}
+
+/** `line` as a new line after the last import, or before the first statement. */
+function newImportLine(statements: readonly Statement[], line: string): TextEdit {
+    const imports = statements.filter((s): s is ImportStatement => s.type === "ImportStatement")
     const lastImport = imports[imports.length - 1]
     if (lastImport) {
         const at = { line: lastImport.line.end, character: 0 }
