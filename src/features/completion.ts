@@ -18,7 +18,7 @@ import {
 } from "@tilua/parser"
 import type { Analysis, Analyzer } from "../analysis.js"
 import { pathAt, type Spanned } from "../ast-utils.js"
-import { importItems, serviceItems } from "./autoImport.js"
+import { importItems, libraryItems, serviceItems } from "./autoImport.js"
 import { importCompletion } from "./imports.js"
 import { callSignaturesAt } from "./signatureHelp.js"
 import { membersOf, metatableMembersOf, signaturesOf, signatureLabel, type Member } from "./members.js"
@@ -192,6 +192,7 @@ function nameItems(
         ...valueItems(analysis, at, insideFunction(path), typeOf),
         ...contextKeywords(source.slice(0, start)),
         ...importItems(analyzer, analysis, false, taken),
+        ...libraryItems(analysis, taken),
         ...serviceItems(analysis, taken),
     ]
 }
