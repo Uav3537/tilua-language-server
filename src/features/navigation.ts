@@ -28,6 +28,11 @@ export function bindingAt(analysis: Analysis, position: Position): Binding | und
     return undefined
 }
 
+/** The uses of a binding, and where documentation names it. */
+function uses(binding: Binding): Spanned[] {
+    return [...binding.references, ...(binding.docReferences ?? [])] as unknown as Spanned[]
+}
+
 /** Every place the binding appears: its declaration plus every reference. An
  *  implicit `this`/`self` is declared nowhere in the text, so only its uses. */
 function sites(binding: Binding): Spanned[] {
@@ -35,7 +40,7 @@ function sites(binding: Binding): Spanned[] {
     if (binding.declarationNode && !isImplicit(binding.declarationNode)) {
         out.push(binding.declarationNode as unknown as Spanned)
     }
-    out.push(...(binding.references as unknown as Spanned[]))
+    out.push(...uses(binding))
     return out
 }
 
@@ -52,7 +57,7 @@ export function references(
 ): Location[] {
     const binding = bindingAt(analysis, position)
     if (!binding) return []
-    const nodes = includeDeclaration ? sites(binding) : (binding.references as unknown as Spanned[])
+    const nodes = includeDeclaration ? sites(binding) : uses(binding)
     return nodes.map(node => ({ uri: analysis.uri, range: toRange(node) }))
 }
 

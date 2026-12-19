@@ -19,6 +19,7 @@ import {
 } from "@tilua/parser"
 import { bindingOfNode, pathOfUri, samePath, uriOfPath, type Analysis, type Analyzer } from "../analysis.js"
 import { pathAt, toRange, type Spanned } from "../ast-utils.js"
+import { docItem } from "./docs.js"
 import { signaturesOf } from "./members.js"
 
 /** Keep the suggestion list open after picking a folder, to go one level in. */
@@ -162,6 +163,7 @@ function nameItems(analyzer: Analyzer, fromUri: string, specifier: string, befor
             label: name,
             kind: signaturesOf(type).length ? CompletionItemKind.Function : CompletionItemKind.Variable,
             detail: formatType(type),
+            ...docItem(exports.docsOf?.(name)),
         })
     }
     for (const [name, exported] of exports.types) {
@@ -170,6 +172,7 @@ function nameItems(analyzer: Analyzer, fromUri: string, specifier: string, befor
             label: name,
             kind: CompletionItemKind.Interface,
             detail: `type ${name} = ${formatType(exported.type)}`,
+            ...docItem(exported.docs),
         })
     }
     return items

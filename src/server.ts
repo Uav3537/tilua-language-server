@@ -275,9 +275,11 @@ export function createServer(connection: Connection, options: ServerOptions = {}
         p.textDocument.uri, d => inlayHints(analyzer.get(d), p.range), [],
     ))
 
-    // The fixes ride on the diagnostics the editor hands back: nothing to
-    // analyze again.
-    connection.onCodeAction(p => quickFixes(p.textDocument.uri, p.context.diagnostics))
+    // The fixes ride on the diagnostics the editor hands back. Only one that
+    // can be made all over the file asks for the rest of them.
+    connection.onCodeAction(p => quickFixes(p.textDocument.uri, p.context.diagnostics, () => withDocument(
+        p.textDocument.uri, d => diagnostics(analyzer.get(d)), [],
+    )))
 
     documents.listen(connection)
     connection.listen()

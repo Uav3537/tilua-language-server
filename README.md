@@ -27,15 +27,16 @@ project's type libraries, which the server reads from the
 
 | request | notes |
 |---|---|
-| `publishDiagnostics` | syntax, scope (redeclare, assign-to-`const`) and type errors, on open and on every keystroke. A name nothing declares is an error ("Cannot find name 'x'") whenever type libraries are loaded. `--@tilua-nocheck`, `--@tilua-ignore` and `--@tilua-expect-error` silence scope and type errors |
-| `hover` | the type as tilua writes it — the **narrowed** type at a reference, so a guarded `v` reads `string`, not `string \| nil`. Also every name in a type or definitions file: `declare` names (with their overload count), classes (`declare class Part extends BasePart { ...what it adds }`), alias names, object-type properties, type parameters, `infer` names, and any type annotation, which reads as what it resolves to |
+| `publishDiagnostics` | syntax, scope (redeclare, assign-to-`const`) and type errors, on open and on every keystroke. A name nothing declares is an error ("Cannot find name 'x'") whenever type libraries are loaded. `--@tilua-nocheck`, `--@tilua-ignore` and `--@tilua-expect-error` silence scope and type errors. A use of something `@deprecated` is a warning, struck through |
+| `codeAction` | what a diagnostic says would answer it: the missing import of a library, `Replace with 'addAll'` for a deprecated name whose replacement is of a type that fits — with its import, when it is another file's — and the same everywhere in the file |
+| `hover` | the type as tilua writes it — the **narrowed** type at a reference, so a guarded `v` reads `string`, not `string \| nil`. Also every name in a type or definitions file: `declare` names (with their overload count), classes (`declare class Part extends BasePart { ...what it adds }`), alias names, object-type properties, type parameters, `infer` names, and any type annotation, which reads as what it resolves to. Under the type, the documentation: `@desc`, `@param`, `@returns` and `@deprecated` as Markdown |
 | `tilua/hover` | the same hover, at a level the editor asks for (`depth`), and whether there is another (`canExpand`). Level 0 is the shortest true reading — names left as names — and each one opens the names standing a step further in: `const b: Shape`, then `{ kind: "circle", size: number }`, then whatever those are named after. A class stays its name, and a type that names itself opens once. LSP has no way to ask for this, so every other editor gets level 0 through `hover` |
 | `semanticTokens` | colours from the parser, not from patterns — see [Highlighting](#highlighting) |
 | `definition` | the binding's declaration — and from an `import`, the export in the other module |
-| `references`, `documentHighlight` | every use of the binding |
+| `references`, `documentHighlight` | every use of the binding, and each `@param` or `@deprecated` that names it |
 | `rename`, `prepareRename` | refuses names that are not identifiers, and builtins from the definitions files |
-| `completion` | members after `.` / `:` (never the globals there), names in scope — including what hoisting makes visible before its declaration: a function declaration anywhere in its block, and every name of the module inside a function body — type names in a type position; inside an `import`, module paths and the exported names. Inside an object literal written against a type — an annotation, `satisfies`, an argument — the keys that type names, minus the ones already there. A name another file of the project exports is offered too, and picking it adds `import { name } from "./path"` at the top (or joins the import of that file already there). With the Roblox types, each service is offered, and picking one adds `const Players = game:GetService("Players")` under the imports and the services already declared |
-| `signatureHelp` | every overload, with the active parameter — `:` calls count `self` for you |
+| `completion` | members after `.` / `:` (never the globals there), names in scope — including what hoisting makes visible before its declaration: a function declaration anywhere in its block, and every name of the module inside a function body — type names in a type position; inside an `import`, module paths and the exported names. Inside an object literal written against a type — an annotation, `satisfies`, an argument — the keys that type names, minus the ones already there. A name another file of the project exports is offered too, and picking it adds `import { name } from "./path"` at the top (or joins the import of that file already there). With the Roblox types, each service is offered, and picking one adds `const Players = game:GetService("Players")` under the imports and the services already declared. After `@` above a declaration or a member, the documentation tags it does not have yet; after `@param`, the parameters of that function not described yet. An item carries its documentation, and a deprecated one is struck through |
+| `signatureHelp` | every overload, with the active parameter — `:` calls count `self` for you — with the function's documentation and the `@param` of each |
 | `documentSymbol` | functions, type aliases, top-level bindings |
 
 ### Modules
@@ -70,7 +71,7 @@ diagnostics(analysis)
   opened.
 - **No formatting** — there is no tilua printer yet (the compiler owns
   emitting Luau, and it emits *Luau*, not tilua).
-- No code actions, inlay hints, or folding ranges.
+- No folding ranges.
 - Everything `@tilua/parser` does not check is invisible here too: unknown
   properties, writes to `readonly`, generic constraints at call sites,
   metatables.
@@ -127,12 +128,12 @@ draw the buttons is still a proposed one.
 <!-- compatibility:start -->
 ## Compatibility
 
-`@tilua/language-server@14.0.1` works with these tilua packages. *Released with* is the
+`@tilua/language-server@15.0.0` works with these tilua packages. *Released with* is the
 version it was built and tested against.
 
 | Package | Range | Released with | |
 | --- | --- | --- | --- |
-| `@tilua/parser` | `^14.0.1` | 14.0.1 | dependency |
+| `@tilua/parser` | `^15.0.0` | 15.0.0 | dependency |
 <!-- compatibility:end -->
 
 ## Development

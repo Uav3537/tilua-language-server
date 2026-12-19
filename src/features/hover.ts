@@ -8,11 +8,12 @@
  */
 import type { Hover, Position } from "vscode-languageserver"
 import {
-    formatType, isClassType,
+    formatType, isClassType, isIdentifier,
     type Binding, type Expression, type Identifier, type Type, type TypeNode,
 } from "@tilua/parser"
 import { bindingOfNode, type Analysis } from "../analysis.js"
 import { isSpanned, pathAt, toRange, type Spanned } from "../ast-utils.js"
+import { docsAt, docsMarkdown } from "./docs.js"
 import { expandAliases } from "./expand.js"
 import { signaturesOf } from "./members.js"
 
@@ -32,14 +33,20 @@ export function hover(analysis: Analysis, position: Position, depth = 0): Detail
         // nothing to say, as in TypeScript — not the type of the whole
         // expression around it.
         if (UNNAMED.has(path[i].type as string)) return null
+        // Nor on a tag, whose names have been asked already.
+        if (path[i].type === "Docs") return null
         const text = at(analysis, path, i, depth)
         if (!text) continue
         // Whether one more level would say anything is only knowable by
         // asking for it: an alias that stands for a primitive is already as
         // short as it gets, and so is the level after the last name.
         const canExpand = at(analysis, path, i, depth + 1) !== text
+        // A type parameter of an alias's name is not that alias.
+        const named = path[i] as AnyNode
+        const shadowed = named.type === "TypeReference" && !named.namespace && typeParameterInScope(path, i, named.base as string)
+        const docs = shadowed ? undefined : docsMarkdown(docsAt(analysis, path, i))
         return {
-            contents: { kind: "markdown", value: code(text) },
+            contents: { kind: "markdown", value: docs ? `${code(text)}\n\n${docs}` : code(text) },
             range: toRange(path[i]),
             depth,
             canExpand,
@@ -213,6 +220,11 @@ function describe(analysis: Analysis, path: readonly Spanned[], index: number): 
                 const type = types.bindingType.get(binding.id)
                 if (type) return bindingText(binding, type)
             }
+            // `@deprecated Shape`: a type has no binding.
+            if (parent?.type === "DocDeprecated") {
+                const alias = types.aliases.get(name)
+                return alias && (isClassType(alias) ? classText(analysis, name) : `type ${name} = ${pretty(alias)}`)
+            }
             // `x.foo` / `x:foo()` — the member's own type.
             if (parent?.type === "MemberExpression" || parent?.type === "MethodCallExpression") {
                 // The whole `x.foo` is the member; the whole `x:foo()` is
@@ -315,7 +327,7 @@ function classText(analysis: Analysis, name: string): string | undefined {
     const written = isRuntimeClass(analysis, name)
     const head = `${written ? "" : "declare "}class ${name}${superclass ? ` extends ${superclass}` : ""}`
     const lines = own.map(([key, property]) =>
-        `    ${property.readonly ? "readonly " : ""}${key}${property.optional ? "?" : ""}: ${formatType(property.type)}${written ? "" : ","}`)
+        `    ${property.readonly ? "readonly " : ""}${keyText(key)}${property.optional ? "?" : ""}: ${formatType(property.type)}${written ? "" : ","}`)
     return own.length ? `${head} {\n${lines.join("\n")}\n}` : `${head} {}`
 }
 
@@ -418,6 +430,11 @@ function asWritten(node: unknown): string | undefined {
     return folded.length ? folded : undefined
 }
 
+/** A key as `formatType` writes it: quoted where it has to be. */
+function keyText(name: string): string {
+    return isIdentifier(name) ? name : JSON.stringify(name)
+}
+
 function render(type: Type): string {
     const flat = formatType(type)
     if (flat.length <= 80) return flat
@@ -426,7 +443,7 @@ function render(type: Type): string {
         if (type.indexer) lines.push(`    [${formatType(type.indexer.key)}]: ${formatType(type.indexer.value)},`)
         for (const [name, property] of type.properties) {
             const readonly = property.readonly ? "readonly " : ""
-            lines.push(`    ${readonly}${name}${property.optional ? "?" : ""}: ${formatType(property.type)},`)
+            lines.push(`    ${readonly}${keyText(name)}${property.optional ? "?" : ""}: ${formatType(property.type)},`)
         }
         return `{\n${lines.join("\n")}\n}`
     }

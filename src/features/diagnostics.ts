@@ -1,9 +1,10 @@
 /** Syntax errors, scope errors and type errors, as one list. */
 import { DiagnosticSeverity, DiagnosticTag, type Diagnostic } from "vscode-languageserver"
-import { applyDirectives, UNUSED_EXPECT_ERROR, UNUSED_EXPECT_WARNING, type Directive } from "@tilua/parser"
+import { applyDirectives, UNUSED_EXPECT_ERROR, UNUSED_EXPECT_WARNING, type Directive, type TypeDiagnostic } from "@tilua/parser"
 import type { Analysis } from "../analysis.js"
 import { toRange, toPosition } from "../ast-utils.js"
 import { libraryImportEdit } from "./autoImport.js"
+import type { FixData } from "./quickFixes.js"
 
 /** A name a module library has, used where nothing imports it: the analysis
  *  says where to import it from, which the fix writes. */
@@ -14,6 +15,13 @@ function importFix(analysis: Analysis, message: string): { data: { fix: { title:
     if (!match) return {}
     const [, name, specifier] = match
     return { data: { fix: { title: `Import ${name} from "${specifier}"`, edit: libraryImportEdit(analysis, name, specifier) } } }
+}
+
+/** The fix the analysis gives, with the import it needs written out. */
+function typeFix(analysis: Analysis, fix: NonNullable<TypeDiagnostic["fix"]>): { data: FixData } {
+    if (!("replace" in fix)) return { data: { fix } }
+    const edit = fix.import && libraryImportEdit(analysis, fix.import.name, fix.import.from)
+    return { data: { fix: { title: fix.title, replace: fix.replace, ...(edit ? { edit } : {}) } } }
 }
 
 export function diagnostics(analysis: Analysis): Diagnostic[] {
@@ -50,7 +58,8 @@ export function diagnostics(analysis: Analysis): Diagnostic[] {
             code: "type",
             message: d.message,
             // A change that answers it, offered as a quick fix (`quickFixes`).
-            ...(d.fix ? { data: { fix: d.fix } } : importFix(analysis, d.message)),
+            ...(d.fix ? typeFix(analysis, d.fix) : importFix(analysis, d.message)),
+            ...(d.deprecated ? { tags: [DiagnosticTag.Deprecated] } : {}),
         })),
     ]
 

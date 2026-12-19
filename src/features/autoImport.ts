@@ -15,6 +15,7 @@ import { dirname, join, relative, resolve } from "node:path"
 import { CompletionItemKind, type CompletionItem, type Position, type TextEdit } from "vscode-languageserver"
 import type { ImportStatement, TiluaConfig, Statement } from "@tilua/parser"
 import { pathOfUri, samePath, type Analysis, type Analyzer } from "../analysis.js"
+import { docItem, firstLineOf } from "./docs.js"
 import { signaturesOf } from "./members.js"
 
 /** Names exported by the project's other files, as completions that import
@@ -51,6 +52,7 @@ export function importItems(
                 // Same name, different file: order by file so the list is
                 // stable rather than however the directory was walked.
                 sortText: `4${name} ${specifier}`,
+                ...docItem(typePosition ? exports.types.get(name)?.docs : exports.docsOf?.(name)),
                 additionalTextEdits: [importEdit(analyzer, analysis, file, name, specifier, typePosition)],
             })
         }
@@ -154,7 +156,7 @@ function newImportLine(statements: readonly Statement[], line: string): TextEdit
         return { range: { start: at, end: at }, newText: `${line}\n` }
     }
     const first = statements[0]
-    const at = { line: first ? first.line.start - 1 : 0, character: 0 }
+    const at = { line: first ? firstLineOf(first) - 1 : 0, character: 0 }
     return { range: { start: at, end: at }, newText: first ? `${line}\n\n` : `${line}\n` }
 }
 
@@ -170,7 +172,7 @@ function serviceInsertion(statements: readonly Statement[]): { position: Positio
     // Nothing declared at the top yet: a blank line before the code.
     const first = statements[0]
     return first
-        ? { position: { line: first.line.start - 1, character: 0 }, gap: "\n" }
+        ? { position: { line: firstLineOf(first) - 1, character: 0 }, gap: "\n" }
         : { position: { line: 0, character: 0 }, gap: "" }
 }
 
