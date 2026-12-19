@@ -296,6 +296,18 @@ function identifier(analysis: Analysis, node: AnyNode, parent: AnyNode | undefin
         case "FunctionTypeParameter":
             if (parent.id === node) return as("parameter", ["declaration"])
             break
+        // Of a signature with no body, there is no binding to ask.
+        case "DocParam":
+            return as("parameter")
+        // `task.wait`: a name, then members. One with no binding is a member
+        // beside the one documented.
+        case "DocDeprecated":
+            if ((parent.replacement as unknown[])[0] === node) {
+                if (bindingOfNode(analysis, node)) break
+                const alias = analysis.types.aliases.get(name)
+                if (alias) return as(isClassType(alias) ? "class" : "type")
+            }
+            return as("property")
         case "GenericTypeParameter":
         case "InferTypeNode":
             if (parent.id === node) return as("typeParameter", ["declaration"])

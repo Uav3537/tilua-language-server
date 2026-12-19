@@ -14,11 +14,12 @@ import {
 import type { TextDocument } from "vscode-languageserver-textdocument"
 import {
     formatType, isClassType, isUnassignedGlobal, parseWithRecovery, numberType, union,
-    type Binding, type Expression, type ObjectPattern, type ObjectPatternProperty, type Program, type Type, type TypeNode,
+    type Binding, type Docs, type Expression, type ObjectPattern, type ObjectPatternProperty, type Program, type Type, type TypeNode,
 } from "@tilua/parser"
 import type { Analysis, Analyzer } from "../analysis.js"
 import { pathAt, type Spanned } from "../ast-utils.js"
 import { importItems, libraryItems, serviceItems } from "./autoImport.js"
+import { bindingDocs, docItem, docTagCompletion, paramDocs, siblingItems } from "./docs.js"
 import { importCompletion } from "./imports.js"
 import { callSignaturesAt } from "./signatureHelp.js"
 import { membersOf, metatableMembersOf, signaturesOf, signatureLabel, type Member } from "./members.js"
@@ -34,6 +35,10 @@ export function completion(
     // `--@`: the directives a comment can hold.
     const inDirective = directiveCompletion(document, position)
     if (inDirective) return inDirective
+
+    // `@` above a declaration: the documentation tags, and their parameters.
+    const inTag = docTagCompletion(analyzer, document, position)
+    if (inTag) return inTag
 
     // A module path or imported name: answered from the other module.
     const inImport = importCompletion(analyzer, document, position)
@@ -103,7 +108,9 @@ export function completion(
     if (cheap) {
         const path = pathAt(cheap.analysis.program, at, true)
         if (!needsTypes(path)) {
-            return nameItems(analyzer, cheap.analysis, path, at, source, start, binding => cheap.known.get(binding.name))
+            return nameItems(analyzer, cheap.analysis, path, at, source, start, 
+                binding => cheap.known.get(binding.name),
+                binding => (binding.kind === "param" ? paramDocs(cheap.analysis, binding) : cheap.docs.get(binding.name)))
         }
     }
 
@@ -118,13 +125,11 @@ export function completion(
     const patternKeys = patternKeyItems(first.analysis, first.path)
     if (patternKeys) return patternKeys
 
+    if (replacesType(first.path)) return typeItems(first.analysis)
+
     // A type position wants type names, not values.
     if (inTypePosition(first.path)) {
-        const named: CompletionItem[] = [...first.analysis.types.aliases].map(([name, type]) => ({
-            label: name,
-            kind: isClassType(type) ? CompletionItemKind.Class : CompletionItemKind.Interface,
-            detail: isClassType(type) ? "class" : "type",
-        }))
+        const named = typeItems(first.analysis)
         const primitives: CompletionItem[] = PRIMITIVES.map(name => ({
             label: name,
             kind: CompletionItemKind.Keyword,
@@ -154,7 +159,24 @@ export function completion(
     return nameItems(
         analyzer, first.analysis, first.path, at, source, start,
         binding => first.analysis.types.bindingType.get(binding.id),
+        binding => bindingDocs(first.analysis, binding),
     )
+}
+
+function typeItems(analysis: Analysis): CompletionItem[] {
+    return [...analysis.types.aliases].map(([name, type]) => ({
+        label: name,
+        kind: isClassType(type) ? CompletionItemKind.Class : CompletionItemKind.Interface,
+        detail: isClassType(type) ? "class" : "type",
+        ...docItem(analysis.types.typeDocsOf(name)),
+    }))
+}
+
+/** Is this `@deprecated |` above a type, which gives way to another? */
+function replacesType(path: readonly Spanned[]): boolean {
+    const at = path.findLastIndex(n => n.type === "Docs")
+    const owner = at > 0 ? path[at - 1].type : undefined
+    return owner === "TypeAliasStatement" || owner === "DeclareClassStatement"
 }
 
 /** Whether what is being completed reads types: a position in a type, or the
@@ -164,7 +186,8 @@ function needsTypes(path: readonly Spanned[]): boolean {
     const index = path.findLastIndex(
         n => n.type === "Identifier" && (n as unknown as { name: string }).name === PLACEHOLDER,
     )
-    if (index < 0 || inTypePosition(path)) return true
+    if (index < 0 || inTypePosition(path) || replacesType(path)) return true
+    if (path[index - 1]?.type === "DocDeprecated") return false
     return path.slice(Math.max(0, index - 3), index).some(
         n => n.type === "TableExpression" || n.type === "ObjectPattern" || n.type === "ObjectPatternProperty",
     )
@@ -180,17 +203,27 @@ function nameItems(
     source: string,
     start: number,
     typeOf: (binding: Binding) => Type | undefined,
+    docsOf: (binding: Binding) => Docs | undefined,
 ): CompletionItem[] {
+    // `@deprecated |`: something declared, which a keyword is not.
+    if (path.some(n => n.type === "DocDeprecated")) {
+        const beside = siblingItems(path)
+        const names = valueItems(analysis, at, true, typeOf, docsOf).filter(item => item.kind !== CompletionItemKind.Keyword)
+        return [...beside, ...names.filter(item => !beside.some(b => b.label === item.label))]
+    }
     const taken = new Set<string>()
     for (const binding of analysis.scopes.bindings.values()) {
         if (!isUnassignedGlobal(binding)) taken.add(binding.name)
     }
+    // `typeof |` in a type names a value: the same names, and no keyword.
+    const query = inTypeQuery(path)
     // The speculative copy is the document with one word swapped, which is
     // all these read — analyzing the document itself as well would double
     // what a keystroke costs.
     return [
-        ...valueItems(analysis, at, insideFunction(path), typeOf),
-        ...contextKeywords(source.slice(0, start)),
+        ...valueItems(analysis, at, insideFunction(path), typeOf, docsOf)
+            .filter(item => !query || item.kind !== CompletionItemKind.Keyword),
+        ...(query ? [] : contextKeywords(source.slice(0, start))),
         ...importItems(analyzer, analysis, false, taken),
         ...libraryItems(analysis, taken),
         ...serviceItems(analysis, taken),
@@ -394,6 +427,7 @@ function objectKeyItems(
             kind: CompletionItemKind.Field,
             detail: `${member.property.optional ? "?" : ""}: ${formatType(member.property.type)}`,
             insertText: colon ? member.name : `${member.name}: `,
+            ...docItem(member.property.docs),
         }))
 }
 
@@ -464,6 +498,7 @@ function patternKeyItems(analysis: Analysis, path: readonly Spanned[]): Completi
             label: member.name,
             kind: CompletionItemKind.Field,
             detail: `${member.property.optional ? "?" : ""}: ${formatType(member.property.type)}`,
+            ...docItem(member.property.docs),
         }))
 }
 
@@ -577,7 +612,7 @@ function memberItems(analysis: Analysis, access: Spanned, ancestors: readonly Sp
             || (member.property.private.protected === true && inside.size > 0))
         .map(member => {
             const lent = inherited.includes(member)
-            const item = memberItem(member.name, member.property.type, member.property.readonly)
+            const item = { ...memberItem(member.name, member.property.type, member.property.readonly), ...docItem(member.property.docs) }
             // What every value of the kind answers to comes after what this
             // one holds — as JavaScript lists an object's own keys first.
             return lent && !colon ? { ...item, sortText: `${INHERITED_SORT}${member.name}` } : item
@@ -631,6 +666,7 @@ function valueItems(
     at: Position,
     inFunction: boolean,
     typeOf: (binding: Binding) => Type | undefined,
+    docsOf: (binding: Binding) => Docs | undefined,
 ): CompletionItem[] {
     const items: CompletionItem[] = []
     const seen = new Set<string>()
@@ -649,6 +685,7 @@ function valueItems(
             label: binding.name,
             kind: kindOf(type, binding.kind),
             detail: type ? formatType(type) : undefined,
+            ...docItem(docsOf(binding)),
             // Locals before globals, and globals before library names.
             sortText: `${binding.isBuiltin ? 2 : binding.kind === "global" ? 1 : 0}${binding.name}`,
         })
@@ -688,11 +725,16 @@ function kindOf(type: Type | undefined, bindingKind: string): CompletionItemKind
 /** Is the cursor inside a type annotation? Every type node's name ends in
  *  `TypeNode`, plus the couple that do not. */
 function inTypePosition(path: readonly Spanned[]): boolean {
-    return path.some(n =>
+    return !inTypeQuery(path) && path.some(n =>
         !!n.type && (n.type.endsWith("TypeNode") || n.type === "TypeReference"
             || n.type === "TypeAliasStatement" || n.type === "ExportTypeAliasStatement"
             || n.type === "DeclareClassStatement"),
     )
+}
+
+/** Is the cursor on the value a type's `typeof` names? */
+function inTypeQuery(path: readonly Spanned[]): boolean {
+    return path.some(n => n.type === "TypeofTypeNode")
 }
 
 const PRIMITIVES = [

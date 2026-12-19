@@ -25,7 +25,7 @@ import {
     findConfig, resolveTypeLibraries, moduleCandidates, importExpressions, libraryDeclarations, type TypedModule,
     isModuleLibrary, libraryModuleIndex, libraryImportHints,
     type Program, type ScopeAnalysis, type TypeAnalysis, type ParseError, type ModuleExports,
-    type Binding, type Identifier, type Type, type TiluaConfig, type ConfigProblem, type ProjectHost,
+    type Binding, type Docs, type Identifier, type Type, type TiluaConfig, type ConfigProblem, type ProjectHost,
     type LibraryDeclarations, type Directives,
 } from "@tilua/parser"
 import type { TextDocument } from "vscode-languageserver-textdocument"
@@ -120,10 +120,13 @@ function installedOwnLibraries(directory: string, host: ProjectHost): string[] {
  *  Scope analysis indexes the two differently: every use is in `bindingOf`,
  *  but a declaration only appears as its binding's `declarationNode`. Asking
  *  `bindingOf` alone is why hovering `const x` — as opposed to a later `x` —
- *  used to show nothing. */
+ *  used to show nothing. A name documentation writes (`@param x`) is of the
+ *  binding it names, too. */
 export function bindingOfNode(analysis: Analysis, node: object): Binding | undefined {
     const used = getBinding(analysis.scopes, node as Identifier)
     if (used) return used
+    const documented = analysis.scopes.docBindingOf.get(node as Identifier)
+    if (documented !== undefined) return analysis.scopes.bindings.get(documented)
     return declarationIndex(analysis).get(node)
 }
 
@@ -734,7 +737,7 @@ export class Analyzer {
      *  all a plain word being completed needs, and they cost a fraction of
      *  the types. `undefined` when the file was never analyzed, which has
      *  nothing to stand in for the types. */
-    scopesOnly(uri: string, source: string): { analysis: Analysis; known: ReadonlyMap<string, Type> } | undefined {
+    scopesOnly(uri: string, source: string): { analysis: Analysis; known: ReadonlyMap<string, Type>; docs: ReadonlyMap<string, Docs> } | undefined {
         const last = this.cache.get(uri)
         if (!last) return undefined
         const { globals, noLib, reportUndeclared, libraryExports } = this.setupFor(pathOfUri(uri))
@@ -743,11 +746,14 @@ export class Analyzer {
         // The types of the last full analysis, by name: a keystroke behind,
         // which is right for every name the keystroke did not declare.
         const known = new Map<string, Type>()
+        const docs = new Map<string, Docs>()
         for (const binding of last.scopes.bindings.values()) {
             const type = last.types.bindingType.get(binding.id)
             if (type) known.set(binding.name, type)
+            const said = last.types.docsOf(binding.id)
+            if (said) docs.set(binding.name, said)
         }
-        return { analysis: { ...last, uri, version: -1, source, program, parseErrors: errors, directives, scopes }, known }
+        return { analysis: { ...last, uri, version: -1, source, program, parseErrors: errors, directives, scopes }, known, docs }
     }
 
     /** The file an import in the file at `path` names, if there is one —

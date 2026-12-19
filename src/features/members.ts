@@ -91,14 +91,10 @@ export function membersOf(
  *  works out which metatable a value has; `metatable` is its answer. */
 export function metatableMembersOf(
     type: Type | undefined,
-    metatable: (type: Type) => ReadonlyMap<string, Type>,
+    metatable: (type: Type) => ReadonlyMap<string, ObjectProperty>,
 ): Member[] {
     if (!type) return []
-    return [...metatable(type)].map(([name, member]) => ({
-        name,
-        property: { type: member, optional: false },
-        isMethod: takesSelf(member),
-    }))
+    return [...metatable(type)].map(([name, property]) => ({ name, property, isMethod: takesSelf(property.type) }))
 }
 
 export function takesSelf(type: Type): boolean {

@@ -8,9 +8,10 @@
  */
 import type { Position, SignatureHelp, SignatureInformation } from "vscode-languageserver"
 import type { TextDocument } from "vscode-languageserver-textdocument"
-import { parseWithRecovery, type Expression, type FunctionType, type Program } from "@tilua/parser"
-import type { Analyzer, Analysis } from "../analysis.js"
+import { parseWithRecovery, type Docs, type Expression, type FunctionType, type Identifier, type Program } from "@tilua/parser"
+import { bindingOfNode, type Analyzer, type Analysis } from "../analysis.js"
 import { containsPosition, pathAt, type Spanned } from "../ast-utils.js"
+import { bindingDocs, markup, memberDocs, signatureMarkdown } from "./docs.js"
 import { signaturesOf, signatureLabel } from "./members.js"
 
 export interface CallLike extends Spanned {
@@ -50,14 +51,14 @@ function callAt(program: Program, position: Position): CallLike | undefined {
 export function callSignaturesAt(
     analysis: Analysis,
     position: Position,
-): { signatures: FunctionType[]; parameter: number; written: number; selfOffset: number } | undefined {
+): { call: CallLike; signatures: FunctionType[]; parameter: number; written: number; selfOffset: number } | undefined {
     const call = callAt(analysis.program, position)
     if (!call) return undefined
     const found = callSignatures(analysis, call)
     if (!found) return undefined
     const { signatures, selfOffset } = found
     const written = placeOf(analysis, call.arguments, activeArgument(call, position))
-    return { signatures, parameter: written + selfOffset, written, selfOffset }
+    return { call, signatures, parameter: written + selfOffset, written, selfOffset }
 }
 
 /** Every overload a call may be of, and how many parameters `:` fills before
@@ -83,13 +84,28 @@ export function callSignatures(analysis: Analysis, call: CallLike): { signatures
 function helpAt(analysis: Analysis, position: Position): SignatureHelp | null {
     const found = callSignaturesAt(analysis, position)
     if (!found) return null
-    const { signatures, written, selfOffset } = found
+    const { call, signatures, written, selfOffset } = found
+    const shared = calleeDocs(analysis, call)
 
     // A rest parameter is the last one listed, and takes every argument from
     // its place on.
     const infos: SignatureInformation[] = signatures.map(signature => {
         const { label, parameters, rest } = signatureLabel(signature)
-        return { label, parameters: [...parameters, ...rest].map(p => ({ label: p })) }
+        const docs = signature.docs ?? shared
+        const documentation = markup(signatureMarkdown(docs))
+        const named = new Set(signature.params.map(p => p.name))
+        return {
+            label,
+            ...(documentation ? { documentation } : {}),
+            parameters: [...parameters, ...rest].map((p, i) => {
+                const param = signature.params[i]
+                // The type keeps no name for a rest parameter: it is the one
+                // described that none of the others is.
+                const said = docs?.params.find(d => (param ? d.name.name === param.name : !named.has(d.name.name)))
+                const text = markup(said?.description)
+                return { label: p, ...(text ? { documentation: text } : {}) }
+            }),
+        }
     })
 
     // Pick the overload that could still accept this many arguments.
@@ -105,6 +121,16 @@ function helpAt(analysis: Analysis, position: Position): SignatureHelp | null {
             Math.max(0, infos[active].parameters!.length - 1),
         ),
     }
+}
+
+/** What documents the name a call calls by. */
+function calleeDocs(analysis: Analysis, call: CallLike): Docs | undefined {
+    const node = call as unknown as Expression
+    if (node.type === "MethodCallExpression") return memberDocs(analysis, node.object, node.method.name)
+    const callee = node.type === "CallExpression" ? node.callee : undefined
+    if (callee?.type === "MemberExpression") return memberDocs(analysis, callee.object, callee.property.name)
+    const binding = callee?.type === "Identifier" ? bindingOfNode(analysis, callee as Identifier) : undefined
+    return binding && bindingDocs(analysis, binding)
 }
 
 function methodType(analysis: Analysis, call: CallLike): undefined | ReturnType<Analysis["types"]["typeOf"]["get"]> {

@@ -15,7 +15,7 @@ import { completion } from "../src/features/completion.js"
 import { signatureHelp } from "../src/features/signatureHelp.js"
 import { documentSymbols } from "../src/features/symbols.js"
 import { SymbolKind } from "vscode-languageserver"
-import { semanticTokens } from "../src/features/semanticTokens.js"
+import { semanticTokens, semanticTokensLegend } from "../src/features/semanticTokens.js"
 import { quickFixes } from "../src/features/quickFixes.js"
 import { inlayHints } from "../src/features/inlayHints.js"
 import type { Position } from "vscode-languageserver"
@@ -41,6 +41,10 @@ function open(source: string): { document: TextDocument; cursor: Position } {
     const document = TextDocument.create(`file:///test${documentCount++}.tilua`, "tilua", 1, text)
     return { document, cursor: index < 0 ? { line: 0, character: 0 } : document.positionAt(index) }
 }
+
+/** A hover without the documentation under it: a library's prose is not what
+ *  these cases are about, and it changes with the library. */
+const codeOf = (value: string | undefined): string | undefined => value?.replace(/\n```\n\n[^]*$/, "")
 
 function check(name: string, actual: unknown, expected: unknown): void {
     const a = JSON.stringify(actual)
@@ -72,8 +76,8 @@ function contains(name: string, haystack: readonly string[], needle: string): vo
 {
     const { document, cursor } = open(`const part = Instance.new("Part")\nprint(part.Posi‸tion)\n`)
     const result = hover(analyzer.get(document), cursor)
-    check("hover: property of a Roblox class", (result?.contents as { value: string }).value,
-        "```tilua-hover\nPosition: Vector3\n```")
+    check("hover: property of a Roblox class", codeOf((result?.contents as { value: string }).value),
+        "```tilua-hover\nPosition: Vector3")
 }
 
 // Declarations, not just uses. Scope analysis indexes these separately, and
@@ -296,10 +300,13 @@ function contains(name: string, haystack: readonly string[], needle: string): vo
         hoverText(`const ReplicatedStorage = game:GetService("ReplicatedStorage")\nconst ty‸pe = typeof ReplicatedStorage\n`),
         `const type: "Instance"`)
     check("classes: a class shows what it extends and adds",
-        hoverText(`const p: Pa‸rt = Instance.new("Part")\n`),
+        codeOf(hoverText(`const p: Pa‸rt = Instance.new("Part")\n`)),
         "declare class Part extends FormFactorPart {\n    Shape: Enum.PartType,\n}")
+    check("hover: a key that needs quotes keeps them on a line of its own",
+        hoverText(`type Bo‸ss = { "Sans Undertale Boss": { Thumbnail: string, Price: number }, "with-dash"?: number, Normal: string }\n`),
+        `type Boss = {\n    "Sans Undertale Boss": { Price: number, Thumbnail: string },\n    "with-dash"?: number,\n    Normal: string,\n}`)
     check("classes: an empty subclass",
-        hoverText(`const s: ReplicatedSto‸rage = game:GetService("ReplicatedStorage")\n`),
+        codeOf(hoverText(`const s: ReplicatedSto‸rage = game:GetService("ReplicatedStorage")\n`)),
         "declare class ReplicatedStorage extends Instance {}")
     check("classes: hovering a declaration",
         hoverText(`declare class Do‸g extends Instance { Bark: (self: Dog) => nil }\n`),
@@ -633,6 +640,18 @@ function contains(name: string, haystack: readonly string[], needle: string): vo
         keywordsAt(`const x: ‸\n`, typeKeywords), ["extends", "infer", "keyof", "typeof"])
     check("completion: a type argument too",
         keywordsAt(`type B = Partial<‸>\n`, typeKeywords), ["extends", "infer", "keyof", "typeof"])
+    const queryAt = (src: string): boolean[] => {
+        const { document, cursor } = open(`type Kind = "a"\nconst Config = { hp: 1 }\nfunction f<T>(x: T) {}\n${src}`)
+        const labels = completion(analyzer, document, cursor).map(i => i.label)
+        return ["Config", "Kind", "const", "hp"].map(name => labels.includes(name))
+    }
+    check("completion: `typeof` in a type offers values, and no types", [
+        queryAt("f<typeof ‸>(1)"), queryAt("f<typeof Con‸>(1)"), queryAt("type A = Partial<typeof ‸>"),
+        queryAt("const z: keyof typeof ‸"), queryAt("type A = Partial<‸>"),
+    ], [[true, false, false, false], [true, false, false, false], [true, false, false, false], [true, false, false, false], [false, true, false, false]])
+    check("completion: the members of what `typeof` names", [
+        queryAt("f<typeof Config.‸>(1)"), queryAt("type A = Partial<typeof Config.‸>"),
+    ], [[false, false, false, true], [false, false, false, true]])
     check("completion: `extends` after a type parameter's name", keywordsAt(`function f<K ‸>() end\n`), ["extends"])
     check("completion: `as` and `satisfies` after an expression",
         keywordsAt(`const v = { a: 1 } ‸\n`), ["as", "satisfies"])
@@ -847,6 +866,10 @@ print(later)
             edits("auto3.tilua", `import { ORIGIN } from "./shared/shapes"\nprint(ORIGIN)\ndist‸\n`, "distance"), [[0, 15, ", distance"]])
         check("auto-import: a type in a type position",
             edits("auto4.tilua", `const p: Poi‸ = { x: 1, y: 2 }\n`, "Point"), [[0, 0, `import { Point } from "./shared/shapes"\n\n`]])
+        check("auto-import: a value where a type's `typeof` names one", [
+            edits("auto8.tilua", `type A = Partial<typeof ORIG‸>\n`, "ORIGIN"),
+            edits("auto9.tilua", `type A = typeof Poi‸\n`, "Point"),
+        ], [[[0, 0, `import { ORIGIN } from "./shared/shapes"\n\n`]], undefined])
         check("auto-import: not for a name already in scope",
             edits("auto5.tilua", `const distance = 1\ndist‸\n`, "distance"), undefined)
 
@@ -1002,7 +1025,7 @@ print(later)
 {
     const messagesOf = (src: string): string[] => diagnostics(analyzer.get(open(src).document)).map(d => d.message)
 
-    check("arguments: a string where a number is expected", messagesOf(`wait("")\n`),
+    check("arguments: a string where a number is expected", messagesOf(`task.wait("")\n`),
         ["Argument of type '\"\"' is not assignable to parameter of type 'number | nil'"])
     check("arguments: a literal outside a literal union",
         messagesOf(`declare function pick(kind: "a" | "b"): nil\npick("c")\n`),
@@ -1012,7 +1035,7 @@ print(later)
     check("arguments: the same through a method call",
         messagesOf(`game:GetService("Nope")\n`).length, 1)
     check("arguments: correct calls stay clean",
-        messagesOf(`wait()\nwait(1)\nprint(game:GetService("Players"), game.GetService(game, "Workspace"))\n`), [])
+        messagesOf(`task.wait()\ntask.wait(1)\nprint(game:GetService("Players"), game.GetService(game, "Workspace"))\n`), [])
 
     const labelsAt = (src: string): string[] => {
         const { document, cursor } = open(src)
@@ -1455,7 +1478,7 @@ print(fromC)
     }
     check("hover: a method's name in a `:` call is the method, not its result", [
         at(`const list: number[] = []\nlist:pu‸sh(1)\n`),
-        at(`const part = Instance.new("Part")\npart:Des‸troy()\n`),
+        codeOf(at(`const part = Instance.new("Part")\npart:Des‸troy()\n`)),
     ], [
         "push: (self: number[], ...args: number[]) => number",
         "Destroy: (self: Instance) => void",
@@ -1902,6 +1925,177 @@ print(fromC)
     const item = (Array.isArray(items) ? items : items?.items ?? []).find(i => i.label === "kit")
     check("library module: completed with its import", [item?.detail, item?.additionalTextEdits?.[0]?.newText],
         [`import { kit } from "kit"`, `import { kit } from "kit"\n\n`])
+}
+
+// --- documentation tags ---------------------------------------------------
+{
+    const at = <T>(src: string, ask: (document: TextDocument, cursor: Position) => T): T => {
+        const { document, cursor } = open(src)
+        return ask(document, cursor)
+    }
+    const hoverText = (src: string): string | undefined => at(src, (d, c) =>
+        (hover(analyzer.get(d), c)?.contents as { value: string } | undefined)?.value.replace(/^```tilua-hover\n[^]*?\n```\n*/, ""))
+    const items = (src: string) => at(src, (d, c) => completion(analyzer, d, c))
+    const labels = (src: string): string[] => items(src).map(i => i.label)
+    const ADD = `@desc --Adds two numbers.\n@param a --The first\n@param b --The second\n@returns --The sum\n@deprecated addAll --Too few\nfunction add(a: number, b: number): number { return a + b }\nfunction addAll(a: number, b: number): number { return a + b }\n`
+    const ADD_DOCS = "**Deprecated** — use `addAll` instead. Too few\n\nAdds two numbers.\n\n*@param* `a` — The first\n\n*@param* `b` — The second\n\n*@returns* — The sum"
+
+    check("docs hover: a use", hoverText(`${ADD}ad‸d(1, 2)\n`), ADD_DOCS)
+    check("docs hover: the declaration", hoverText(ADD.replace("function add(", "function ad‸d(")), ADD_DOCS)
+    check("docs hover: a parameter", hoverText(ADD.replace("return a", "return ‸a")), "The first")
+    check("docs hover: the name in '@param'", hoverText(ADD.replace("@param a", "@param ‸a")), "The first")
+    check("docs hover: nothing on the tag itself", at(ADD.replace("@desc", "@de‸sc"), (d, c) => hover(analyzer.get(d), c)), null)
+    check("docs hover: nothing in its text", at(ADD.replace("Adds two", "Adds t‸wo"), (d, c) => hover(analyzer.get(d), c)), null)
+    const MEMBERS = `interface P {\n    @desc --How wide.\n    width: number\n    @deprecated width\n    w: number\n    @param to --Where\n    move: (to: number) => nil\n}\ndeclare p: P\n`
+    check("docs hover: a member", hoverText(`${MEMBERS}print(p.wi‸dth)\n`), "How wide.")
+    check("docs hover: a member's declaration", hoverText(MEMBERS.replace("    width", "    wi‸dth")), "How wide.")
+    check("docs hover: a destructured member", hoverText(`${MEMBERS}const { wi‸dth } = p\n`), "How wide.")
+    check("docs hover: a key written against the type", hoverText(`${MEMBERS}const q: { @desc --How tall.\nh: number } = { ‸h: 1 }\n`), "How tall.")
+
+    const offered = items(`${ADD}ad‸\n`).find(i => i.label === "add")
+    check("docs completion: a name's text, struck through",
+        [(offered?.documentation as { value: string } | undefined)?.value, offered?.tags], [ADD_DOCS, [1]])
+    const member = items(`${MEMBERS}print(p.‸)\n`)
+    check("docs completion: a member's", member.map(i => [i.label, (i.documentation as { value: string } | undefined)?.value, i.tags]).slice(0, 2),
+        [["width", "How wide.", undefined], ["w", "**Deprecated** — use `width` instead", [1]]])
+
+    check("docs completion: tags after '@'", labels(`@‸\nfunction f(a: number) {}\n`), ["@desc", "@param", "@returns", "@deprecated", "@native"])
+    check("docs completion: tags already there are not offered", labels(`@desc --x\n@re‸\n@returns --y\nfunction f(a: number) {}\n`), ["@param", "@deprecated", "@native"])
+    check("docs completion: a member that is no function", labels(`interface P {\n    @‸\n    get w(): number\n}\n`), ["@desc", "@deprecated"])
+    check("docs completion: before there is a declaration", labels(`@‸\n`).length, 5)
+    check("docs completion: '@' in a long comment is text", labels(`--[[\n@‸\n]]\nfunction f() {}\n`).includes("@desc"), false)
+
+    const PARAMS = `@desc --x\n@param a --y\n@param ‸\nexport function f(a: number, b: string, ...rest: number[]) {}\n`
+    check("docs completion: the parameters not described yet", labels(PARAMS), ["b", "rest"])
+    check("docs completion: a parameter brings its '--'",
+        at(PARAMS, (d, c) => TextDocument.applyEdits(d, [completion(analyzer, d, c)[0].textEdit as never]).split("\n")[2]), "@param b --")
+    check("docs completion: but not twice",
+        at(`@param ‸ --text\nfunction f(a: number) {}\n`, (d, c) => TextDocument.applyEdits(d, [completion(analyzer, d, c)[0].textEdit as never]).split("\n")[0]), "@param a --text")
+    check("docs completion: an arrow function's parameters", labels(`@param ‸\nconst f = (x: number, y: number) => x + y\n`), ["x", "y"])
+    check("docs completion: a method's, without 'this'", labels(`class C {\n    @param ‸\n    function go(far: number) {}\n}\n`), ["far"])
+    check("docs completion: an interface member's", labels(`interface P {\n    @param ‸\n    go: (far: number) => nil\n}\n`), ["far"])
+    check("docs completion: read from the type where none is written",
+        labels(`type H = (who: string, what: number) => nil\n@param who --x\n@param ‸\nconst h: H = (a, b) => {}\n`), ["what"])
+    check("docs completion: an overload's own", labels(`function f(a: number): number\n@param ‸\nfunction f(b: string): string\nfunction f(c: any): any { return c }\n`), ["b"])
+    const instead = labels(`@deprecated ‸\nfunction f() {}\nfunction g() {}\n`)
+    check("docs completion: what to use instead", [instead.includes("g"), instead.includes("return")], [true, false])
+    check("docs completion: a member's replacement is one beside it",
+        labels(`class C {\n    @deprecated ‸\n    a: number = 1\n    b: number = 2\n}\n`).slice(0, 1), ["b"])
+
+    const help = at(`${ADD}add(1, ‸)\n`, (d, c) => signatureHelp(analyzer, d, c))
+    check("docs signature help: the function's text and each parameter's", [
+        (help?.signatures[0].documentation as { value: string })?.value,
+        help?.signatures[0].parameters?.map(p => (p.documentation as { value: string })?.value), help?.activeParameter,
+    ], ["**Deprecated** — use `addAll` instead. Too few\n\nAdds two numbers.\n\n*@returns* — The sum", ["The first", "The second"], 1])
+    const rest = at(`@param all --Every one\nfunction f(a: number, ...all: number[]) {}\nf(1, ‸)\n`, (d, c) => signatureHelp(analyzer, d, c))
+    check("docs signature help: a rest parameter", rest?.signatures[0].parameters?.map(p => (p.documentation as { value: string })?.value), [undefined, "Every one"])
+    const method = at(`${MEMBERS}p.move(‸)\n`, (d, c) => signatureHelp(analyzer, d, c))
+    check("docs signature help: a member", (method?.signatures[0].parameters?.[0].documentation as { value: string })?.value, "Where")
+
+    const renamed = (src: string, name: string): string => at(src, (d, c) =>
+        TextDocument.applyEdits(d, rename(analyzer.get(d), c, name)?.changes?.[d.uri] ?? []))
+    check("docs rename: a parameter takes its '@param' along", renamed(`@param a --x\nfunction f(a‸: number) { return a }\n`, "z"),
+        `@param z --x\nfunction f(z: number) { return z }\n`)
+    check("docs rename: from the tag", renamed(`@param ‸a --x\nfunction f(a: number) { return a }\n`, "z"),
+        `@param z --x\nfunction f(z: number) { return z }\n`)
+    check("docs rename: a replacement", renamed(`@deprecated g\nfunction f() {}\nfunction g‸() {}\n`, "h"),
+        `@deprecated h\nfunction f() {}\nfunction h() {}\n`)
+    check("docs rename: a member's replacement is no variable", renamed(`const b‸ = 1\ninterface P {\n    @deprecated b\n    a: number\n    b: number\n}\n`, "z"),
+        `const z = 1\ninterface P {\n    @deprecated b\n    a: number\n    b: number\n}\n`)
+
+    const tokens = at(`@param a --x\n@deprecated task.wait\nfunction f(a: number) {}\n`, (d) => semanticTokens(analyzer.get(d)).data)
+    const types: string[] = []
+    for (let i = 0; i < 15; i += 5) types.push(semanticTokensLegend.tokenTypes[tokens[i + 3]])
+    check("docs tokens: a parameter, a name and its member", types, ["parameter", "variable", "property"])
+
+    const fixes = (src: string) => at(src, d => {
+        const found = diagnostics(analyzer.get(d))
+        const deprecated = found.filter(x => x.tags?.includes(2))
+        return {
+            found,
+            deprecated,
+            actions: quickFixes(d.uri, deprecated.slice(0, 1), () => found).map(a =>
+                [a.title, TextDocument.applyEdits(d, a.edit!.changes![d.uri]).split("\n").slice(-3, -1)]),
+        }
+    })
+    const two = fixes(`${ADD}add(1, 2)\nadd(3, 4)\n`)
+    check("docs diagnostics: struck through at each use", two.deprecated.map(d => [d.range.start.line, d.severity, d.message]),
+        [[7, 2, "'add' is deprecated; use 'addAll' instead"], [8, 2, "'add' is deprecated; use 'addAll' instead"]])
+    check("docs quick fix: one, or every one", two.actions, [
+        ["Replace with 'addAll'", ["addAll(1, 2)", "add(3, 4)"]],
+        ["Replace with 'addAll' everywhere in this file", ["addAll(1, 2)", "addAll(3, 4)"]],
+    ])
+    check("docs quick fix: a single use has one", fixes(`${ADD}print(1)\nadd(1, 2)\n`).actions.length, 1)
+    check("docs quick fix: none of another type",
+        fixes(`@deprecated g\nfunction f(a: number) {}\nfunction g(a: string) {}\nf(1)\n`).actions, [])
+    check("docs diagnostics: a directive silences it", fixes(`${ADD}--@tilua-expect-warning\nadd(1, 2)\n`).found, [])
+
+    const TYPES = `@desc --A shape.\n@deprecated Form\ntype Shape = { n: number }\ntype Form = { n: number }\n@desc --A box.\nclass Box {}\n`
+    const SHAPE_DOCS = "**Deprecated** — use `Form` instead\n\nA shape."
+    check("docs hover: a type", [
+        hoverText(`${TYPES}let s: Sha‸pe = { n: 1 }\n`), hoverText(TYPES.replace("type Shape", "type Sha‸pe")),
+        hoverText(`${TYPES}let b: Bo‸x | nil = nil\n`), hoverText(`${TYPES}const b = Bo‸x.new()\n`),
+        hoverText(`${TYPES}function f<Shape>(a: Sha‸pe) {}\n`),
+    ], [SHAPE_DOCS, SHAPE_DOCS, "A box.", "A box.", ""])
+    check("docs hover: the type a tag names", at(TYPES.replace("Form", "For‸m"), (d, c) => (hover(analyzer.get(d), c)?.contents as { value: string } | undefined)?.value),
+        "```tilua-hover\ntype Form = { n: number }\n```")
+    const typed = items(`${TYPES}let s: Sha‸\n`).find(i => i.label === "Shape")
+    check("docs completion: a type's", [(typed?.documentation as { value: string } | undefined)?.value, typed?.tags], [SHAPE_DOCS, [1]])
+    check("docs completion: tags of a type", [labels(`@‸\ntype T = { n: number }\n`), labels(`@‸\nexport class C {}\n`), labels(`@‸\ntype F = (a: number) => nil\n`).slice(0, 3)],
+        [["@desc", "@deprecated"], ["@desc", "@deprecated"], ["@desc", "@param", "@returns"]])
+    check("docs completion: a function type's parameters", labels(`@param ‸\ntype F = (far: number) => nil\n`), ["far"])
+    const forType = labels(`@deprecated ‸\ntype T = number\ntype U = number\nconst v = 1\n`)
+    check("docs completion: a type gives way to a type", [forType.includes("U"), forType.includes("v")], [true, false])
+
+    const LITERAL = `const t = {\n    @desc --How far.\n    @param to --Where\n    go: (to: number) => to,\n    @deprecated go\n    old: 1,\n}\n`
+    check("docs hover: a member of an object literal", [hoverText(`${LITERAL}t.g‸o(1)\n`), hoverText(LITERAL.replace("    go:", "    g‸o:"))],
+        ["How far.\n\n*@param* `to` — Where", "How far.\n\n*@param* `to` — Where"])
+    check("docs completion: in an object literal", [
+        labels("const t = {\n    @‸\n    go: (to: number) => to,\n}\n"), labels("const t = {\n    a: 1,\n    @param ‸\n    go: (to: number) => to,\n}\n"),
+        labels("const t = {\n    @deprecated ‸\n    a: 1,\n    b: 2,\n}\n").slice(0, 1),
+    ], [["@desc", "@param", "@returns", "@deprecated"], ["to"], ["b"]])
+    check("docs rename: a parameter of an object literal's function", renamed("const t = {\n    @param to --x\n    go: (t‸o: number) => to,\n}\n", "z"),
+        "const t = {\n    @param z --x\n    go: (z: number) => z,\n}\n")
+    check("docs quick fix: a type's other name", fixes(`${TYPES}let s: Shape = { n: 1 }\nprint(s)\n`).actions, [["Replace with 'Form'", ["let s: Form = { n: 1 }", "print(s)"]]])
+
+    const service = items(`@desc --x\nfunction f() {\n    Player‸\n}\n`).find(i => i.label === "Players")
+    check("docs: a line added at the top goes above a documented declaration", service?.additionalTextEdits?.[0].range.start.line, 0)
+}
+
+// Documentation across files.
+{
+    const { mkdtempSync, writeFileSync } = await import("node:fs")
+    const { tmpdir } = await import("node:os")
+    const { join } = await import("node:path")
+    const { pathToFileURL } = await import("node:url")
+    const root = mkdtempSync(join(tmpdir(), "tilua-docs-"))
+    writeFileSync(join(root, "tilua.config.json"), JSON.stringify({ types: [] }))
+    writeFileSync(join(root, "m.tilua"), `@desc --Old one\n@deprecated neu\nexport function old(a: number) {}\nexport function neu(a: number) {}\n`)
+    writeFileSync(join(root, "t.tilua"), `@deprecated Neu\nexport type Old = { n: number }\nexport type Neu = { n: number }\n`)
+    const projects = new Analyzer()
+    const openFile = (path: string, text: string): TextDocument => {
+        writeFileSync(join(root, path), text)
+        return TextDocument.create(pathToFileURL(join(root, path)).href, "tilua", 1, text)
+    }
+    const main = openFile("main.tilua", `import { old } from "./m"\nold(1)\nold(2)\n`)
+    const found = diagnostics(projects.get(main))
+    const actions = quickFixes(main.uri, found.slice(0, 1), () => found)
+    check("docs modules: the fix imports the replacement, once",
+        actions.map(a => TextDocument.applyEdits(main, a.edit!.changes![main.uri])), [
+            `import { old, neu } from "./m"\nneu(1)\nold(2)\n`,
+            `import { old, neu } from "./m"\nneu(1)\nneu(2)\n`,
+        ])
+    check("docs modules: hover on the import", (hover(projects.get(main), { line: 0, character: 10 })?.contents as { value: string }).value.endsWith("Old one"), true)
+    const brace = openFile("brace.tilua", `import {  } from "./m"\n`)
+    check("docs modules: completing an imported name", completion(projects, brace, { line: 0, character: 9 }).map(i => [i.label, i.tags]), [["old", [1]], ["neu", undefined]])
+    const types = openFile("types.tilua", `import { Old } from "./t"\nlet o: Old = { n: 1 }\n`)
+    const typeFound = diagnostics(projects.get(types))
+    check("docs modules: a type's replacement is imported", quickFixes(types.uri, typeFound).map(a => TextDocument.applyEdits(types, a.edit!.changes![types.uri])),
+        [`import { Old, Neu } from "./t"\nlet o: Neu = { n: 1 }\n`])
+    const wanted = openFile("wanted.tilua", `let o: Ol\n`)
+    check("docs modules: a type that imports itself", completion(projects, wanted, { line: 0, character: 9 }).find(i => i.label === "Old")?.tags, [1])
+    const auto = openFile("auto.tilua", `ol\n`)
+    check("docs modules: completing one that imports itself", completion(projects, auto, { line: 0, character: 2 }).find(i => i.label === "old")?.tags, [1])
 }
 
 for (const failure of failures) console.log(`FAIL ${failure}`)
