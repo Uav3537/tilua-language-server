@@ -1477,7 +1477,7 @@ print(fromC)
             ?.value.replace(/^```tilua-hover\n|\n```$/g, "")
     }
     check("hover: a method's name in a `:` call is the method, not its result", [
-        at(`const list: number[] = []\nlist:pu‸sh(1)\n`),
+        codeOf(at(`const list: number[] = []\nlist:pu‸sh(1)\n`)),
         codeOf(at(`const part = Instance.new("Part")\npart:Des‸troy()\n`)),
     ], [
         "push: (self: number[], ...args: number[]) => number",
@@ -1971,7 +1971,24 @@ print(fromC)
         at(PARAMS, (d, c) => TextDocument.applyEdits(d, [completion(analyzer, d, c)[0].textEdit as never]).split("\n")[2]), "@param b --")
     check("docs completion: but not twice",
         at(`@param ‸ --text\nfunction f(a: number) {}\n`, (d, c) => TextDocument.applyEdits(d, [completion(analyzer, d, c)[0].textEdit as never]).split("\n")[0]), "@param a --text")
-    check("docs completion: an arrow function's parameters", labels(`@param ‸\nconst f = (x: number, y: number) => x + y\n`), ["x", "y"])
+    check("docs completion: text over several lines stays", [
+        labels(`interface P {\n    @param ‸ --[[\n        Where\n    ]]\n    go: (far: number) => nil\n}\n`),
+        labels(`interface P {\n    @param f‸ar --[[\n        Where\n    ]]\n    go: (far: number) => nil\n}\n`),
+        labels(`@pa‸ram far --[[\n    Where\n]]\nfunction go(far: number) {}\n`).includes("@param"),
+    ], [["far"], ["far"], true])
+    const inType = (src: string) => at(src, (d, c) => (hover(analyzer.get(d), c)?.contents as { value: string } | undefined)?.value)
+    const FAR = "```tilua-hover\n(parameter) far: number\n```\n\nHow far"
+    check("docs hover: a function type's parameter, and its name in '@param'", [
+        inType(`declare g: {\n    @param far --How far\n    go: (f‸ar: number) => nil,\n}\n`),
+        inType(`declare g: {\n    @param f‸ar --How far\n    go: (far: number) => nil,\n}\n`),
+        inType(`interface P {\n    @param far --How far\n    go(f‸ar: number): nil\n}\n`),
+        inType(`@param far --How far\ntype F = (f‸ar: number) => nil\n`),
+        inType(`@param far --How far\ndeclare function go(f‸ar: number): nil\n`),
+        inType(`@param far --How far\nconst go: (f‸ar: number) => nil = (far) => nil\n`),
+    ], [FAR, FAR, FAR, FAR, FAR, FAR])
+    check("docs hover: not a parameter of the same name further in",
+        inType(`@param far --How far\ntype F = (far: (f‸ar: number) => nil) => nil\n`), "```tilua-hover\n(parameter) far: number\n```")
+    check("docs completion: an arrow function's parameters",labels(`@param ‸\nconst f = (x: number, y: number) => x + y\n`), ["x", "y"])
     check("docs completion: a method's, without 'this'", labels(`class C {\n    @param ‸\n    function go(far: number) {}\n}\n`), ["far"])
     check("docs completion: an interface member's", labels(`interface P {\n    @param ‸\n    go: (far: number) => nil\n}\n`), ["far"])
     check("docs completion: read from the type where none is written",
@@ -2046,6 +2063,21 @@ print(fromC)
     check("docs completion: a function type's parameters", labels(`@param ‸\ntype F = (far: number) => nil\n`), ["far"])
     const forType = labels(`@deprecated ‸\ntype T = number\ntype U = number\nconst v = 1\n`)
     check("docs completion: a type gives way to a type", [forType.includes("U"), forType.includes("v")], [true, false])
+
+    const documentationOf = (src: string, label: string): string | undefined =>
+        (items(src).find(i => i.label === label)?.documentation as { value: string } | undefined)?.value
+    const begins = (text: string | undefined): string | undefined => text?.slice(0, 20)
+    check("docs: the language's own types and methods", [
+        hoverText(`type X = Exc‸lude<string | nil, nil>\n`), hoverText(`type X = Part‸ial<{ a: number }>\n`),
+        hoverText(`const s = ("a"):tr‸im()\n`), hoverText(`const xs = [1]\nxs:po‸p()\n`), hoverText(`const t = { a: 1 }\nt:ke‸ys()\n`),
+        documentationOf(`type X = Excl‸\n`, "Exclude"), documentationOf(`type X = Part‸\n`, "Partial"),
+        documentationOf(`const xs = [1]\nxs:‸\n`, "pop"),
+    ].map(begins), [
+        "`T` without what is ", "`T` with every membe", "A copy without the w", "Takes out the last e", "The table's keys, in",
+        "`T` without what is ", "`T` with every membe", "Takes out the last e",
+    ])
+    const padded = at(`("a"):padStart(3, ‸)\n`, (d, c) => signatureHelp(analyzer, d, c))
+    check("docs signature help: a method of the language's", (padded?.signatures[0].parameters?.at(-1)?.documentation as { value: string } | undefined)?.value, "A space when left out")
 
     const LITERAL = `const t = {\n    @desc --How far.\n    @param to --Where\n    go: (to: number) => to,\n    @deprecated go\n    old: 1,\n}\n`
     check("docs hover: a member of an object literal", [hoverText(`${LITERAL}t.g‸o(1)\n`), hoverText(LITERAL.replace("    go:", "    g‸o:"))],

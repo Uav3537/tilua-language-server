@@ -13,7 +13,7 @@ import {
 } from "@tilua/parser"
 import { bindingOfNode, type Analysis } from "../analysis.js"
 import { isSpanned, pathAt, toRange, type Spanned } from "../ast-utils.js"
-import { docsAt, docsMarkdown } from "./docs.js"
+import { describedTypeParam, docsAt, docsMarkdown } from "./docs.js"
 import { expandAliases } from "./expand.js"
 import { signaturesOf } from "./members.js"
 
@@ -192,11 +192,13 @@ function describe(analysis: Analysis, path: readonly Spanned[], index: number): 
                     }
                     break
                 case "FunctionTypeParameter":
-                    if (parent.id === node) {
-                        const type = typeOfNode(parent.typeAnnotation)
-                        return type && `(parameter) ${name}${parent.optional ? "?" : ""}: ${pretty(type)}`
-                    }
-                    break
+                case "DocParam": {
+                    const param = parent.type === "DocParam" ? describedTypeParam(analysis, identifier)?.param
+                        : parent.id === node ? parent : undefined
+                    if (!param) break
+                    const type = typeOfNode(param.typeAnnotation)
+                    return type && `(parameter) ${name}${param.optional ? "?" : ""}: ${pretty(type)}`
+                }
                 case "GenericTypeParameter":
                     if (parent.id === node) return typeParameterText(analysis, parent)
                     break

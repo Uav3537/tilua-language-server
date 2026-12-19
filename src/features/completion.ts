@@ -139,7 +139,9 @@ export function completion(
         const aliases = first.analysis.types.aliases
         const intrinsics: CompletionItem[] = INTRINSIC_TYPES
             .filter(name => !aliases.has(name))
-            .map(name => ({ label: name, kind: CompletionItemKind.Interface, detail: "type" }))
+            .map(name => ({
+                label: name, kind: CompletionItemKind.Interface, detail: "type", ...docItem(first.analysis.types.typeDocsOf(name)),
+            }))
         const keywords: CompletionItem[] = TYPE_KEYWORDS.map(name => ({
             label: name,
             kind: CompletionItemKind.Keyword,
@@ -746,7 +748,7 @@ const PRIMITIVES = [
 export const INHERITED_SORT = "~"
 
 const INTRINSIC_TYPES = [
-    "Exclude", "Uppercase", "Lowercase", "Capitalize", "Uncapitalize", "ObjectKeys", "ObjectValues", "ObjectEntries",
+    "Exclude", "NoInfer", "ClassName", "Uppercase", "Lowercase", "Capitalize", "Uncapitalize", "ObjectKeys", "ObjectValues", "ObjectEntries",
 ]
 
 /** Keywords only a type position can hold. */

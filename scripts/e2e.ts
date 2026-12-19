@@ -129,6 +129,23 @@ const completed = await request("textDocument/completion", {
 const labels = (completed.result as { label: string }[]).map(i => i.label)
 check("completion over the wire", labels.includes("Name"), true)
 
+// A space completes the name `@param` is about, and nothing anywhere else.
+notify("textDocument/didOpen", {
+    textDocument: {
+        uri: `${uri}#space`, languageId: "tilua", version: 1,
+        text: "@param \nfunction f(far: number) {}\nconst a = \n",
+    },
+})
+const afterSpace = async (line: number, character: number): Promise<string[]> => {
+    const { result } = await request("textDocument/completion", {
+        textDocument: { uri: `${uri}#space` },
+        position: { line, character },
+        context: { triggerKind: 2, triggerCharacter: " " },
+    })
+    return (result.items ?? result).map((i: { label: string }) => i.label)
+}
+check("completion after a space", [await afterSpace(0, 7), await afterSpace(2, 10)], [["far"], []])
+
 // Diagnostics arrive as a notification, on open and after every change.
 await new Promise(r => setTimeout(r, 200))
 const published = notifications.filter(n => n.method === "textDocument/publishDiagnostics" && n.params.uri === uri)

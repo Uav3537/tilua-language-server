@@ -8,7 +8,7 @@ import { CompletionItemKind, CompletionItemTag, InsertTextFormat, type Command, 
 import type { TextDocument } from "vscode-languageserver-textdocument"
 import {
     parseWithRecovery, tokenize, writtenParams,
-    type Binding, type Docs, type DocParam, type Documented, type Expression, type Identifier, type ObjectPattern,
+    type Binding, type Docs, type DocParam, type Documented, type Expression, type FunctionTypeParameter, type Identifier, type ObjectPattern,
     type Program, type Statement, type TypeNode,
 } from "@tilua/parser"
 import { bindingOfNode, type Analysis, type Analyzer } from "../analysis.js"
@@ -71,10 +71,43 @@ export function paramDocs(analysis: Analysis, binding: Binding): Docs | undefine
     }
     for (const name of binding.docReferences) {
         const param = index.get(name)
-        if (param) return { type: "Docs", line: param.line, column: param.column, params: [], description: param.description }
+        if (param) return docsOfParam(param)
     }
     return undefined
 }
+
+interface DescribedParam { param: FunctionTypeParameter; doc: DocParam }
+
+const typeParamIndexes = new WeakMap<Program, Map<Identifier, DescribedParam>>()
+
+/** The parameter of a function type and the `@param` about it, by the name of
+ *  either. A type's parameters have no binding to find one another through. */
+export function describedTypeParam(analysis: Analysis, name: Identifier): DescribedParam | undefined {
+    let index = typeParamIndexes.get(analysis.program)
+    if (!index) {
+        index = new Map()
+        walk(analysis.program, (node, parent) => {
+            if (node.type !== "Docs") return
+            const docs = node as unknown as Docs
+            const owner = docs.params.length ? ownerOf(parent as AnyNode | undefined, docs) : undefined
+            if (!owner) return
+            let type = owner.type === "FunctionTypeNode" ? owner : annotationOf(owner)
+            while (type?.type === "ParenthesizedTypeNode") type = type.typeAnnotation
+            if (type?.type !== "FunctionTypeNode") return
+            for (const doc of docs.params) {
+                const param = type.params.find(p => p.id && p.name === doc.name.name)
+                if (!param) continue
+                index!.set(param.id!, { param, doc })
+                index!.set(doc.name, { param, doc })
+            }
+        })
+        typeParamIndexes.set(analysis.program, index)
+    }
+    return index.get(name)
+}
+
+const docsOfParam = (param: DocParam): Docs =>
+    ({ type: "Docs", line: param.line, column: param.column, params: [], description: param.description })
 
 export function bindingDocs(analysis: Analysis, binding: Binding): Docs | undefined {
     return analysis.types.docsOf(binding.id) ?? paramDocs(analysis, binding)
@@ -136,6 +169,12 @@ export function docsAt(analysis: Analysis, path: readonly Spanned[], index: numb
                 return parent.key === node ? parent.docs as Docs | undefined : undefined
             case "DeclareStatement":
                 return parent.id === node ? parent.docs as Docs | undefined : undefined
+            case "FunctionTypeParameter":
+            case "DocParam": {
+                const described = describedTypeParam(analysis, node as unknown as Identifier)
+                if (described) return docsOfParam(described.doc)
+                break
+            }
         }
     } else if (node.type !== "IdentifierPattern" && node.type !== "FunctionParameter" && node.type !== "TypedIdentifier") {
         return undefined
@@ -173,6 +212,13 @@ const TAGS = [
     { name: "native", detail: "Luau attribute: compile this function to native code", insert: "native" },
 ] as const
 
+/** Whether a space just typed at `position` is one a parameter's name goes
+ *  after. A space asks for completion everywhere, and only here is it meant. */
+export function spaceAsksForParam(document: TextDocument, position: Position): boolean {
+    const before = document.getText({ start: { line: position.line, character: 0 }, end: position })
+    return /^\s*@param[^\S\n]+$/.test(before)
+}
+
 /** `@|` and `@param |` at the start of a line, or `undefined` elsewhere. */
 export function docTagCompletion(analyzer: Analyzer, document: TextDocument, position: Position): CompletionItem[] | undefined {
     const lines = document.getText().split("\n")
@@ -190,7 +236,9 @@ export function docTagCompletion(analyzer: Analyzer, document: TextDocument, pos
 
     // The tag being typed rarely parses, and may repeat another: a `@param`
     // of a name no function has stands in for it.
-    lines[position.line] = `${match[1]}@param ${PLACEHOLDER} --`
+    // The text already there stays: a `--[[` may go on past this line.
+    const text = after.indexOf("--")
+    lines[position.line] = `${match[1]}@param ${PLACEHOLDER} ${text < 0 ? "--" : after.slice(text)}`
     const patched = lines.join("\n")
     if (!isTag(patched)) return undefined
     const target = documentedIn(parseWithRecovery(patched).program)
@@ -270,6 +318,18 @@ function ownerOf(around: AnyNode | undefined, docs: Docs): Target | undefined {
     return members.find(m => m.docs === docs) as Target | undefined
 }
 
+/** The type a declaration is written with. */
+function annotationOf(node: Target): TypeNode | undefined {
+    switch (node.type) {
+        case "ClassField": return node.typeAnnotation
+        case "TableTypeProperty":
+        case "DeclareStatement": return node.valueType
+        case "TypeAliasStatement": return node.definition
+        case "VariableDeclaration": return node.name.type === "IdentifierPattern" ? node.name.typeAnnotation : undefined
+        default: return undefined
+    }
+}
+
 /** The parameters `@param` can name, from the types where the declaration
  *  does not write them out: `const f: Handler = ...`. */
 function paramsOf(analyzer: Analyzer, document: TextDocument, patched: string, node: Target): string[] {
@@ -278,9 +338,7 @@ function paramsOf(analyzer: Analyzer, document: TextDocument, patched: string, n
     const analysis = analyzer.analyze(document.uri, -1, patched, true)
     const target = documentedIn(analysis.program)?.node
     if (!target) return []
-    const annotation = target.type === "ClassField" ? target.typeAnnotation
-        : target.type === "TableTypeProperty" || target.type === "DeclareStatement" ? target.valueType
-        : target.type === "TypeAliasStatement" ? target.definition : undefined
+    const annotation = annotationOf(target)
     const binding = target.type === "VariableDeclaration" ? bindingOfNode(analysis, target.name) : undefined
     const value = target.type === "TableFieldNamed" ? target.value : target.type === "TableFieldShorthand" ? target.name : undefined
     const type = value ? analysis.types.typeOf.get(value) : annotation ? analysis.types.typeOfTypeNode.get(annotation as TypeNode)

@@ -14,6 +14,7 @@ import type { ConfigProblem } from "@tilua/parser"
 import { Analyzer, pathKey, pathOfUri, uriOfPath, type Analysis, type AnalyzerOptions } from "./analysis.js"
 import { importDefinition } from "./features/imports.js"
 import { diagnostics } from "./features/diagnostics.js"
+import { spaceAsksForParam } from "./features/docs.js"
 import { hover } from "./features/hover.js"
 import { definition, references, highlights, prepareRename, rename } from "./features/navigation.js"
 import { completion } from "./features/completion.js"
@@ -69,8 +70,9 @@ export function createServer(connection: Connection, options: ServerOptions = {}
                 // `.` and `:` open a member list; the rest of the time
                 // completion is asked for as you type a word.
                 // plus the characters that start or extend an import path,
-                // and the `@` of a `--@tilua-...` directive.
-                triggerCharacters: [".", ":", "\"", "'", "/", "@"],
+                // the `@` of a `--@tilua-...` directive, and the space of
+                // `@param |` (answered nowhere else).
+                triggerCharacters: [".", ":", "\"", "'", "/", "@", " "],
                 resolveProvider: false,
             },
             signatureHelpProvider: { triggerCharacters: ["(", ","], retriggerCharacters: [","] },
@@ -259,6 +261,8 @@ export function createServer(connection: Connection, options: ServerOptions = {}
     }
 
     connection.onCompletion(p => {
+        if (p.context?.triggerCharacter === " "
+            && !withDocument(p.textDocument.uri, d => spaceAsksForParam(d, p.position), false)) return []
         const items = withDocument(p.textDocument.uri, d => completion(analyzer, d, p.position), [])
         const incomplete = analyzer.warmPending
         warmSoon()

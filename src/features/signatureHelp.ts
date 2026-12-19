@@ -138,7 +138,8 @@ function methodType(analysis: Analysis, call: CallLike): undefined | ReturnType<
     const method = (call as unknown as { method: { name: string } }).method
     const objectType = analysis.types.typeOf.get(object)
     if (!objectType) return undefined
-    return memberType(objectType, method.name, analysis)
+    // What its metatable lends it (`text:padStart`) is no member of its own.
+    return memberType(objectType, method.name, analysis) ?? analysis.types.propertyOf(objectType, method.name)?.type
 }
 
 function memberType(
