@@ -792,10 +792,18 @@ export class Analyzer {
             const closure = new Map(context.reads)
             /** Modules still being checked that this one read, by key. */
             const inCycle = new Map<string, string>()
+            // A name is not called unused while what uses it may be in the
+            // part that did not parse, nor in a definitions file, which is
+            // all for others.
+            const configured = context.project.config?.typechecks
+            const typechecks = errors.length || uri.endsWith(".d.tilua")
+                ? { ...configured, noUnusedLocals: false, noUnusedParameters: false }
+                : configured
             const typed = analyzeModuleTypes(program, scopes, {
                 libs,
                 noLib,
                 libraryModules,
+                typechecks,
                 diagnostics: !quiet,
                 reportUnknownTypes: reportUndeclared,
                 resolveModule: specifier => {

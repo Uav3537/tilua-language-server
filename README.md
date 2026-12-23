@@ -27,7 +27,7 @@ project's type libraries, which the server reads from the
 
 | request | notes |
 |---|---|
-| `publishDiagnostics` | syntax, scope (redeclare, assign-to-`const`) and type errors, on open and on every keystroke. A name nothing declares is an error ("Cannot find name 'x'") whenever type libraries are loaded. `--@tilua-nocheck`, `--@tilua-ignore` and `--@tilua-expect-error` silence scope and type errors. A use of something `@deprecated` is a warning, struck through |
+| `publishDiagnostics` | syntax, scope (redeclare, assign-to-`const`) and type errors, on open and on every keystroke. A name nothing declares is an error ("Cannot find name 'x'") whenever type libraries are loaded. `--@tilua-nocheck`, `--@tilua-ignore` and `--@tilua-expect-error` silence scope and type errors. A use of something `@deprecated` is a warning, struck through. Code that never runs and names nothing uses — variables, parameters, functions, classes, imports, type aliases — are dimmed; start a name with `_` to leave it alone |
 | `codeAction` | what a diagnostic says would answer it: the missing import of a library, `Replace with 'addAll'` for a deprecated name whose replacement is of a type that fits — with its import, when it is another file's — and the same everywhere in the file |
 | `hover` | the type as tilua writes it — the **narrowed** type at a reference, so a guarded `v` reads `string`, not `string \| nil`. Also every name in a type or definitions file: `declare` names (with their overload count), classes (`declare class Part extends BasePart { ...what it adds }`), alias names, object-type properties, type parameters, `infer` names, and any type annotation, which reads as what it resolves to. Under the type, the documentation: `@desc`, `@param`, `@returns` and `@deprecated` as Markdown |
 | `tilua/hover` | the same hover, at a level the editor asks for (`depth`), and whether there is another (`canExpand`). Level 0 is the shortest true reading — names left as names — and each one opens the names standing a step further in: `const b: Shape`, then `{ kind: "circle", size: number }`, then whatever those are named after. A class stays its name, and a type that names itself opens once. LSP has no way to ask for this, so every other editor gets level 0 through `hover` |
@@ -128,12 +128,12 @@ draw the buttons is still a proposed one.
 <!-- compatibility:start -->
 ## Compatibility
 
-`@tilua/language-server@15.2.0` works with these tilua packages. *Released with* is the
+`@tilua/language-server@15.3.0` works with these tilua packages. *Released with* is the
 version it was built and tested against.
 
 | Package | Range | Released with | |
 | --- | --- | --- | --- |
-| `@tilua/parser` | `^15.2.0` | 15.2.0 | dependency |
+| `@tilua/parser` | `^15.3.0` | 15.3.0 | dependency |
 <!-- compatibility:end -->
 
 ## Development

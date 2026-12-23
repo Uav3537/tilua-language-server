@@ -1,6 +1,6 @@
 {
   "name": "@tilua/language-server",
-  "version": "15.2.0",
+  "version": "15.3.0",
   "description": "Language server for tilua (LSP), built on @tilua/parser",
   "main": "./dist/index.js",
   "module": "./dist/index.js",
@@ -31,17 +31,17 @@
   },
   "keywords": [],
   "author": "",
-  "license": "ISC",
+  "license": "MITNC-1.0",
   "type": "module",
   "devDependencies": {
-    "@tilua-types/roblox": "^14.1.0",
+    "@tilua-types/roblox": "^14.1.1",
     "@types/node": "^22.20.2",
     "tsup": "^8.5.1",
     "tsx": "^4.23.13",
     "typescript": "^5.0.4"
   },
   "dependencies": {
-    "@tilua/parser": "^15.2.0",
+    "@tilua/parser": "^15.3.0",
     "vscode-languageserver": "^10.1.1",
     "vscode-languageserver-textdocument": "^1.0.14"
   },

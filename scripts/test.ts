@@ -8,7 +8,7 @@
  */
 import { TextDocument } from "vscode-languageserver-textdocument"
 import { Analyzer, type Analysis } from "../src/analysis.js"
-import { diagnostics } from "../src/features/diagnostics.js"
+import { diagnostics as allDiagnostics } from "../src/features/diagnostics.js"
 import { hover } from "../src/features/hover.js"
 import { definition, references, rename } from "../src/features/navigation.js"
 import { completion } from "../src/features/completion.js"
@@ -29,6 +29,8 @@ import { parse } from "@tilua/parser"
 const testLibs = ["roblox"].map(name =>
     parse(readFileSync(new URL(`../node_modules/@tilua-types/${name}/index.d.tilua`, import.meta.url), "utf8")))
 const analyzer = new Analyzer({ libs: testLibs })
+/** Without the names nothing uses, which nearly every fragment here has. */
+const diagnostics = (analysis: Analysis) => allDiagnostics(analysis).filter(d => d.code !== "unused")
 let passed = 0
 const failures: string[] = []
 
@@ -687,6 +689,15 @@ function contains(name: string, haystack: readonly string[], needle: string): vo
         diagnostics(analyzer.get(open(`function f(): number {\n    return 1\n    print(2)\n    print(3)\n}\n`).document))
             .map(d => [d.message, d.severity, d.tags, d.range.start.line, d.range.end.line]),
         [["Unreachable code detected", 4, [1], 2, 3]])
+    const unused = (src: string, uri?: string) => {
+        const { document } = open(src)
+        return allDiagnostics(analyzer.get(uri ? TextDocument.create(uri, "tilua", 1, src) : document)).filter(d => d.code === "unused")
+            .map(d => [d.message, d.severity, d.tags, d.range.start.line, d.range.start.character, d.range.end.character])
+    }
+    check("diagnostics: a name nothing uses is dimmed", unused("const abc: number = 1\nfunction go(why: string, _: number) {}\ngo(\"\", 1)\n"),
+        [["'abc' is declared but never used", 4, [1], 0, 6, 9], ["'why' is declared but never used", 4, [1], 1, 12, 15]])
+    check("diagnostics: not in a file with a syntax error, nor a definitions file",
+        [unused("const abc = 1\nconst = 2\n"), unused("type T = number\n", "file:///unused/lib.d.tilua")], [[], []])
     {
         // `if (pcall(f))` tests a result object, always truthy: the fix
         // tests its `success`.
@@ -1383,6 +1394,32 @@ print(fromC)
     put("no-lib/tilua.config.json", JSON.stringify({ noLib: true }))
     const bare = projects.get(openFile("no-lib/x.tilua", "const s: string = string.upper(\"a\")\n"))
     check("projects: `noLib` leaves the standard library out", bare.types.aliases.has("PcallResult"), false)
+
+    // Turned on in the config, and off again while the file stays open.
+    const indexed = openFile("checks/x.tilua", "declare xs: number[]\nconst n: number = xs[1]\nprint(n)\n")
+    const said = (typechecks: unknown): string[] => {
+        put("checks/tilua.config.json", JSON.stringify({ types: [], typechecks }))
+        return diagnostics(projects.get(indexed)).map(d => d.message)
+    }
+    check("projects: `typechecks` are the config's, and follow it as it changes",
+        [said({}), said({ noUncheckedIndexedAccess: true }), said({ noUncheckedIndexedAccess: false })],
+        [[], ["Type 'number | nil' is not assignable to 'number'"], []])
+    // An error where the config says so, dimmed all the same, and said once.
+    {
+        const file = (name: string, source: string) => openFile(`checks/${name}`, source)
+        const code = file("unused.tilua", "const abc = 1\nexport function f(p: number) {\n    return 1\n    print(1)\n}\n")
+        const broken = file("broken.tilua", "const abc = 1\nconst = 2\n")
+        const definitions = file("defs.d.tilua", "type T = number\n")
+        const list = (document: TextDocument) => allDiagnostics(projects.get(document))
+            .filter(d => d.code !== "syntax").map(d => [d.message, d.severity, d.tags])
+        put("checks/tilua.config.json", JSON.stringify({ types: [], typechecks: { noUnusedLocals: true, noUnusedParameters: true, allowUnreachableCode: false } }))
+        check("projects: what nothing uses or runs is an error when `typechecks` say so", list(code), [
+            ["Unreachable code detected", 1, [1]], ["'abc' is declared but never used", 1, [1]], ["'p' is declared but never used", 1, [1]],
+        ])
+        check("projects: but not in a file with a syntax error, nor a definitions file", [list(broken), list(definitions)], [[], []])
+        put("checks/tilua.config.json", JSON.stringify({ types: [] }))
+        check("projects: and only dimmed when they do not", list(code).map(d => d[1]), [4, 4, 4])
+    }
 
     const lite = projects.get(openFile("game/lite/x.tilua", "print(game)\n"))
     check("projects: a nested config replaces the outer one",

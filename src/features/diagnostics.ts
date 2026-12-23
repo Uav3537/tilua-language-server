@@ -1,6 +1,6 @@
 /** Syntax errors, scope errors and type errors, as one list. */
 import { DiagnosticSeverity, DiagnosticTag, type Diagnostic } from "vscode-languageserver"
-import { applyDirectives, UNUSED_EXPECT_ERROR, UNUSED_EXPECT_WARNING, type Directive, type TypeDiagnostic } from "@tilua/parser"
+import { applyDirectives, UNUSED_EXPECT_ERROR, UNUSED_EXPECT_WARNING, unusedNames, type Directive, type TypeDiagnostic } from "@tilua/parser"
 import type { Analysis } from "../analysis.js"
 import { toRange, toPosition } from "../ast-utils.js"
 import { libraryImportEdit } from "./autoImport.js"
@@ -60,6 +60,7 @@ export function diagnostics(analysis: Analysis): Diagnostic[] {
             // A change that answers it, offered as a quick fix (`quickFixes`).
             ...(d.fix ? typeFix(analysis, d.fix) : importFix(analysis, d.message)),
             ...(d.deprecated ? { tags: [DiagnosticTag.Deprecated] } : {}),
+            ...(d.unnecessary ? { tags: [DiagnosticTag.Unnecessary] } : {}),
         })),
     ]
 
@@ -81,17 +82,26 @@ export function diagnostics(analysis: Analysis): Diagnostic[] {
     for (const directive of unusedExpectErrors) unused(directive, DiagnosticSeverity.Error, UNUSED_EXPECT_ERROR)
     for (const directive of unusedExpectWarnings) unused(directive, DiagnosticSeverity.Warning, UNUSED_EXPECT_WARNING)
 
+    // What the project's `typechecks` make an error is dimmed by the error.
+    const place = ({ start }: Diagnostic["range"]): string => `${start.line}:${start.character}`
+    const dimmed = new Set(kept.filter(d => d.tags?.includes(DiagnosticTag.Unnecessary)).map(d => place(d.range)))
+    const dim = (range: Diagnostic["range"], code: string, message: string): void => {
+        if (dimmed.has(place(range))) return
+        out.push({ range, severity: DiagnosticSeverity.Hint, tags: [DiagnosticTag.Unnecessary], source: "tilua", code, message })
+    }
+
     // Code after a `return`, `break` or `continue` — or a call that never
     // returns — is no error, as in TypeScript: it is shown dimmed.
     for (const { from, to } of analysis.types.unreachable) {
-        out.push({
-            range: { start: toRange(from).start, end: toRange(to).end },
-            severity: DiagnosticSeverity.Hint,
-            tags: [DiagnosticTag.Unnecessary],
-            source: "tilua",
-            code: "unreachable",
-            message: "Unreachable code detected",
-        })
+        dim({ start: toRange(from).start, end: toRange(to).end }, "unreachable", "Unreachable code detected")
+    }
+
+    // Dimmed too. Not while the file has a syntax error: what uses a name may
+    // be in the part that did not parse. A definitions file is all for others.
+    if (!analysis.parseErrors.length && !analysis.uri.endsWith(".d.tilua")) {
+        for (const { node, message } of unusedNames(analysis.program, analysis.scopes)) {
+            dim(toRange(node), "unused", message)
+        }
     }
 
     return out
