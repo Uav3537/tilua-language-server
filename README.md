@@ -201,14 +201,14 @@ draw the buttons is still a proposed one.
 <!-- compatibility:start -->
 ## Compatibility
 
-`@tilua/language-server@15.6.0` works with these tilua packages. *Released with* is the
+`@tilua/language-server@15.6.1` works with these tilua packages. *Released with* is the
 version it was built and tested against.
 
 | Package | Range | Released with | |
 | --- | --- | --- | --- |
 | `@tilua-types/roblox` | `^14.2.0` | 14.2.0 | dependency |
 | `@tilua/luau-interop` | `^1.2.0` | 1.2.0 | dependency |
-| `@tilua/parser` | `^15.4.1` | 15.4.1 | dependency |
+| `@tilua/parser` | `^15.5.0` | 15.5.0 | dependency |
 <!-- compatibility:end -->
 
 ## Development
