@@ -1,18 +1,20 @@
 /** Completion in a Luau file. The parser goes on past what is not finished, so
  *  the file is asked about as it is, and not a repaired copy of it. */
-import { CompletionItemKind, type CompletionItem, type Position } from "vscode-languageserver"
+import { CompletionItemKind, CompletionItemTag, InsertTextFormat, type CompletionItem, type Position } from "vscode-languageserver"
 import {
-    nodesAt, typeToString, unionOf,
-    type BaseNode, type Expression, type Node, type Property, type StringLiteral, type TableExpression, type Type,
+    docsOf, nodesAt, typeToString, unionOf,
+    type BaseNode, type DeclarationFile, type Docs, type Expression, type Node, type Property, type StringLiteral, type TableExpression, type Type,
 } from "luau-parser"
 import { requirePathItems } from "../features/imports.js"
 import type { Analyzer } from "../analysis.js"
 import { requireItems, serviceItems } from "./autoRequire.js"
+import { commentItems } from "./comments.js"
+import { enumItems, namedStrings } from "./strings.js"
 import { docsMarkdown, functionsOf, isFunctionType, toLuauPosition } from "./features.js"
 import type { LuauDocument } from "./workspace.js"
 
 const KEYWORDS = [
-    "and", "break", "continue", "do", "else", "elseif", "end", "false", "for", "function", "if", "in", "local", "nil", "not", "or",
+    "and", "break", "const", "continue", "do", "else", "elseif", "end", "false", "for", "function", "if", "in", "local", "nil", "not", "or",
     "repeat", "return", "then", "true", "until", "while", "type", "export",
 ]
 
@@ -21,7 +23,10 @@ const isName = (name: string): boolean => /^[A-Za-z_]\w*$/.test(name)
 export function completion(analyzer: Analyzer, document: LuauDocument, position: Position, trigger?: string): CompletionItem[] {
     const { program, analysis } = document
     const at = toLuauPosition(position)
-    if (program.comments?.some(c => isInComment(c, at))) return []
+    const comment = program.comments?.find(c => isInComment(c, at))
+    if (comment) return commentItems(document, comment, position)
+    // This one only starts something in a comment.
+    if (trigger === "!") return []
 
     const path = nodesAt(program, at)
     const node = path[path.length - 1]
@@ -30,8 +35,8 @@ export function completion(analyzer: Analyzer, document: LuauDocument, position:
     // These only start something in a string.
     if (trigger && "\"'/@".includes(trigger)) return []
 
-    if (parent?.type === "MemberExpression" && node === parent.property) return memberItems(document, parent.object, false)
-    if (parent?.type === "MethodCallExpression" && node === parent.method) return memberItems(document, parent.object, true)
+    if (parent?.type === "MemberExpression" && node === parent.property) return memberItems(document, parent.object, false, callOf(document, position, parent))
+    if (parent?.type === "MethodCallExpression" && node === parent.method) return memberItems(document, parent.object, true, callOf(document, position))
     if (node.type === "TypeReference" || node.type === "ErrorTypeNode") {
         return typeItems(document, position, node.type === "TypeReference" ? node.namespace : undefined)
     }
@@ -44,7 +49,25 @@ export function completion(analyzer: Analyzer, document: LuauDocument, position:
         || parent?.type === "TableFieldPositional" && parent.value === node)
     const keys = isKey ? keyItems(document, table, node) : []
     if (parent?.type === "TableFieldNamed" && parent.name === node) return keys
-    return [...keys, ...nameItems(analyzer, document, at)]
+    return [...keys, ...enumValues(document, node, parent), ...nameItems(analyzer, document, at)]
+}
+
+/** The members of an enum, where a value of it is wanted or compared with. */
+function enumValues(document: LuauDocument, node: Node, parent: Node | undefined): CompletionItem[] {
+    const { analysis } = document
+    let wanted = analysis.expectedTypeOf(node)
+    if (parent?.type === "BinaryExpression" && (parent.operator === "==" || parent.operator === "~=")) {
+        wanted = analysis.typeOf(parent.left === node ? parent.right : parent.left)
+    } else if (parent?.type === "AssignmentStatement") {
+        const target = parent.targets[parent.values.indexOf(node as Expression)]
+        if (target) wanted ??= analysis.typeOf(target)
+    } else if ((node.type === "CallExpression" || node.type === "MethodCallExpression") && node.arguments.length === 0) {
+        // In `f()` there is no argument yet to ask about.
+        const callee = analysis.typeOf(node.type === "CallExpression" ? node.callee : node.method)
+        const types = functionsOf(callee).flatMap(f => f.parameters[node.type === "CallExpression" ? 0 : 1]?.type ?? [])
+        if (types.length > 0) wanted = unionOf(types)
+    }
+    return wanted ? enumItems(document, wanted) : []
 }
 
 function isInComment({ raw, line, column }: { raw: string } & BaseNode, at: { line: number; column: number }): boolean {
@@ -69,33 +92,51 @@ function isNewName(node: Node, parent: Node | undefined): boolean {
     }
 }
 
-function item(label: string, type: Type, docs: string | undefined, isField = false): CompletionItem {
+/** Whether the `()` of a call is to be written after the name of a function: not
+ *  where it is already, nor where the function itself is wanted. */
+function callOf({ source, analysis }: LuauDocument, { line, character }: Position, value?: Node): boolean {
+    if (/^\w*\s*[({"'\[`]/.test(source.split("\n")[line].slice(character))) return false
+    const wanted = value && analysis.expectedTypeOf(value)
+    return !wanted || !isFunctionType(withoutNil(wanted))
+}
+
+const docItem = (docs: Docs | undefined): Pick<CompletionItem, "documentation" | "tags"> => {
+    const value = docsMarkdown(docs)
+    return { ...value && { documentation: { kind: "markdown", value } }, ...docs?.deprecated && { tags: [CompletionItemTag.Deprecated] } }
+}
+
+function item(label: string, type: Type, docs: Docs | undefined, isField = false): CompletionItem {
     const isFunction = isFunctionType(type)
     return {
         label,
         kind: isFunction ? isField ? CompletionItemKind.Method : CompletionItemKind.Function
             : isField ? CompletionItemKind.Field : CompletionItemKind.Variable,
         detail: typeToString(type),
-        ...docs && { documentation: { kind: "markdown", value: docs } },
+        ...docItem(docs),
     }
 }
 
-const withoutNil = (type: Type): Type =>
+export const withoutNil = (type: Type): Type =>
     type.kind === "union" ? unionOf(type.types.filter(t => !(t.kind === "primitive" && t.name === "nil"))) : type
 
 const takesSelf = (property: Property): boolean => functionsOf(property.type).some(f => f.parameters[0]?.name === "self")
 
-function memberItems({ analysis, project }: LuauDocument, object: Expression, isMethod: boolean): CompletionItem[] {
+function memberItems({ analysis, project }: LuauDocument, object: Expression, isMethod: boolean, isCall: boolean): CompletionItem[] {
     const { checker } = project
     const items: CompletionItem[] = []
-    for (const [name, property] of checker.propertiesOf(withoutNil(analysis.typeOf(object)))) {
+    const type = withoutNil(analysis.typeOf(object))
+    const children = type.kind === "extern" ? type.children : undefined
+    for (const [name, property] of checker.propertiesOf(type)) {
         if (!isName(name) || name.startsWith("__")) continue
         const isCalled = takesSelf(property)
-        if (isMethod && !isFunctionType(property.type)) continue
+        const isFunction = isFunctionType(property.type)
+        if (isMethod && !isFunction) continue
         items.push({
-            ...item(name, property.type, docsMarkdown(checker.docsOf(property)), true),
-            // What is meant for the other of `.` and `:` comes last.
-            sortText: `${isCalled === isMethod ? 0 : 1}${name}`,
+            ...item(name, property.type, checker.docsOf(property), true),
+            ...isFunction && isCall && { insertText: `${name}($0)`, insertTextFormat: InsertTextFormat.Snippet },
+            // What is in an instance comes before what every one of its class
+            // has, and what is meant for the other of `.` and `:` last.
+            sortText: `${isCalled !== isMethod ? 2 : children?.has(name) ? 0 : 1}${name}`,
         })
     }
     return items
@@ -123,17 +164,35 @@ function keyItems({ analysis, project }: LuauDocument, table: TableExpression, n
     if (!expected) return []
     const written = new Set(table.fields.flatMap(f => f.type === "TableFieldNamed" && f.name !== node ? [f.name.name] : []))
     return [...project.checker.propertiesOf(withoutNil(expected))].filter(([name]) => isName(name) && !written.has(name))
-        .map(([name, p]) => ({ ...item(name, p.type, docsMarkdown(project.checker.docsOf(p)), true), sortText: `0${name}` }))
+        .map(([name, p]) => ({ ...item(name, p.type, project.checker.docsOf(p), true), sortText: `0${name}` }))
+}
+
+const docsOfGlobals = new WeakMap<object, Map<string, Docs>>()
+
+/** What the definition files say of the globals they declare. */
+function globalDocs(definitions: readonly DeclarationFile[]): Map<string, Docs> {
+    let found = docsOfGlobals.get(definitions)
+    if (found) return found
+    docsOfGlobals.set(definitions, found = new Map())
+    for (const file of definitions) {
+        for (const s of file.statements) {
+            if (s.type !== "DeclareFunctionStatement" && s.type !== "DeclareGlobalStatement") continue
+            const docs = docsOf(s, file)
+            if (docs) found.set(s.name.name, docs)
+        }
+    }
+    return found
 }
 
 function nameItems(analyzer: Analyzer, document: LuauDocument, at: { line: number; column: number }): CompletionItem[] {
     const { analysis, project } = document
     const items = new Map<string, CompletionItem>()
     for (const [name, node] of analysis.variablesAt(at)) {
-        items.set(name, { ...item(name, analysis.typeOf(node), docsMarkdown(analysis.docsOf(node))), sortText: `1${name}` })
+        items.set(name, { ...item(name, analysis.typeOf(node), analysis.docsOf(node)), sortText: `1${name}` })
     }
+    const docs = globalDocs(project.definitions)
     for (const name of project.checker.globalNames) {
-        if (!items.has(name)) items.set(name, { ...item(name, project.checker.globalType(name)!, undefined), sortText: `2${name}` })
+        if (!items.has(name)) items.set(name, { ...item(name, project.checker.globalType(name)!, docs.get(name)), sortText: `2${name}` })
     }
     const taken = new Set(items.keys())
     const added = [...requireItems(analyzer, document, taken), ...serviceItems(document, taken)]
@@ -153,10 +212,16 @@ function stringItems(document: LuauDocument, position: Position, node: StringLit
         const line = document.source.split("\n")[position.line]
         return requirePathItems(document.uri, position, line.slice(start, position.character))
     }
+    if (parent?.type === "IndexExpression" && parent.index === node) {
+        const { checker } = document.project
+        return [...checker.propertiesOf(withoutNil(analysis.typeOf(parent.object)))].filter(([name]) => !/["'\\\n]/.test(name))
+            .map(([name, property]) => item(name, property.type, checker.docsOf(property), true))
+    }
     const compared = parent?.type === "BinaryExpression" && (parent.operator === "==" || parent.operator === "~=")
         ? analysis.typeOf(parent.left === node ? parent.right : parent.left) : undefined
     const wanted = compared ?? analysis.expectedTypeOf(node)
     const values = wanted?.kind === "union" ? wanted.types : wanted ? [wanted] : []
-    return values.flatMap(t => t.kind === "literal" && typeof t.value === "string"
+    const literals = values.flatMap(t => t.kind === "literal" && typeof t.value === "string"
         ? [{ label: t.value, kind: CompletionItemKind.EnumMember }] : [])
+    return literals.length > 0 ? literals : namedStrings(document, node, parent)
 }

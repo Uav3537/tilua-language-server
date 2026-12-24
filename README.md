@@ -54,22 +54,52 @@ it imports changes.
 A `.luau` or `.lua` document is answered from [`luau-parser`](https://www.npmjs.com/package/luau-parser):
 hover, definition, references, rename, completion, signature help, semantic
 highlighting, inlay hints, the outline, and errors: those of syntax, of a
-`.d.luau` too, and of types. The classes and globals of the host are those of the `index.d.luau` that a type library has beside its
-`index.d.tilua`.
+`.d.luau` too, and of types. The types of Luau and Roblox are always there, with a `tilua.config.json` or
+without one. A type library in its `types` adds those of the `index.d.luau` beside
+its `index.d.tilua`, and if it is `luau` or `roblox`, is used in place of the
+version that comes with the server.
 
 A type error is an error under `--!strict`, a warning without it, and not shown
 under `--!nocheck` or in the `outDir` of a build. Only what is certain is one, so
 Luau's own checker can say more; types that are not known are not reported where
 no type library has definitions for Luau.
 
+Hover says what a name is, as it does in tilua: `const x: T`, `(parameter) n: T`,
+`(property) name: T`, and for a class the members it adds. Its code block is
+`luau-hover`, which the VS Code extension has a grammar for; another editor can
+colour it as `luau`. A `.d.luau` has hover, go to definition and an outline too.
+
+A use of something deprecated, by a `@deprecated` in its doc comment or by
+`@[deprecated]`, is a warning and struck through, with a quick fix to what it
+names instead if that is of the same kind. Code after what always leaves its
+block, a call that never returns included, is dimmed.
+
+A name or type that nothing uses is dimmed. One that nothing declares is a warning, where
+a type library has definitions for Luau; name the globals that a script has
+from elsewhere in the `globals` of a `.luaurc`. Quick fixes correct the spelling
+of a name or a field, and add the `require` or `GetService` that is missing.
+
 Completion offers the project's modules and Roblox's services, and writes the
 `local Shop = require("./Shop")` at the top. A file that requires by instance gets
-`require(script.Parent.Shop)`.
+`require(script.Parent.Shop)`. Where an enum is wanted it offers
+`Enum.Material.Wood` and the rest, and in a string the names that fit: classes for
+`Instance.new` and `IsA`, services for `GetService`, properties for
+`GetPropertyChangedSignal`, types for `typeof(x) ==`. In comments it offers
+`--!strict` and the like, and the tags of a doc comment, with the parameters that
+have no `@param` yet.
 
 `require` is followed by path (`./x`, `@self/x`, aliases of a `.luaurc`) and by
 instance (`script.Parent.x`, `game:GetService("ReplicatedStorage").x`): through
 the sourcemap that the config's `sourceMap` names, and without one through the
 folders.
+
+The same sourcemap types the instances: `script.Parent.Shop` is a `ModuleScript`,
+`script` is the file's own, and completion lists what is in each, in
+`WaitForChild("")` too. Go to definition opens the script of one. An instance that
+the sourcemap does not have is `unknown`, and no error, but a `require` of one is a
+warning that says so. Where the sourcemap has the module and its file is not on
+disk, as with what `tilua-sync` builds in memory, hover tells which file it is. The services are in `game`
+without a sourcemap as well.
 
 The two languages import each other. In tilua, `import { a, Point } from "./lib"`
 finds the values and the `export type`s of a `lib.luau`, and completion offers
@@ -171,13 +201,14 @@ draw the buttons is still a proposed one.
 <!-- compatibility:start -->
 ## Compatibility
 
-`@tilua/language-server@15.5.0` works with these tilua packages. *Released with* is the
+`@tilua/language-server@15.6.0` works with these tilua packages. *Released with* is the
 version it was built and tested against.
 
 | Package | Range | Released with | |
 | --- | --- | --- | --- |
-| `@tilua/luau-interop` | `^1.1.0` | 1.1.0 | dependency |
-| `@tilua/parser` | `^15.4.0` | 15.4.0 | dependency |
+| `@tilua-types/roblox` | `^14.2.0` | 14.2.0 | dependency |
+| `@tilua/luau-interop` | `^1.2.0` | 1.2.0 | dependency |
+| `@tilua/parser` | `^15.4.1` | 15.4.1 | dependency |
 <!-- compatibility:end -->
 
 ## Development

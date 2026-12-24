@@ -2,7 +2,7 @@
  *  is `@tilua/luau-interop`'s, which the compiler asks too. */
 import type { LuauEntry, LuauProject, LuauWorkspace } from "@tilua/luau-interop"
 import { isLuauFile } from "@tilua/luau-interop"
-import { parseDeclarationsWithRecovery, type DeclarationFile, type TypeAnalysis } from "luau-parser"
+import { analyzeScopes, parseDeclarationsWithRecovery, type DeclarationFile, type Program, type ScopeAnalysis, type TypeAnalysis } from "luau-parser"
 import type { TextDocument } from "vscode-languageserver-textdocument"
 import { pathOfUri, uriOfPath } from "../analysis.js"
 
@@ -35,6 +35,15 @@ export function openLuau(workspace: LuauWorkspace, document: Pick<TextDocument, 
         uri: document.uri, source: entry.source, program: entry.program, errors: definitions?.errors ?? entry.errors,
         analysis: project.analyze(entry), project, declarations: definitions?.file,
     }
+}
+
+const scopes = new WeakMap<Program, ScopeAnalysis>()
+
+/** The variables of a file. Worked out once, as several features ask. */
+export function scopesOf(program: Program): ScopeAnalysis {
+    let found = scopes.get(program)
+    if (!found) scopes.set(program, found = analyzeScopes(program))
+    return found
 }
 
 /** Where the module that `project` knows by `id` is. */

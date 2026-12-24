@@ -1,6 +1,6 @@
 /** What Luau files have of an export, of a module in either language. */
 import { nodesAt, tokenize, type Node } from "luau-parser"
-import { isLuauFile, walk, type TiluaDeclaration } from "@tilua/luau-interop"
+import { InstanceDeclaration, isLuauFile, walk, type TiluaDeclaration } from "@tilua/luau-interop"
 import { pathOfUri, type Analyzer } from "../analysis.js"
 import { resolveExport, samePlace, type Export, type Site } from "../features/rename.js"
 import { locationOf, sitesOf } from "./features.js"
@@ -40,6 +40,7 @@ export function luauSitesOf(analyzer: Analyzer, target: Export, from: string): S
             const declared = written === name ? analysis.definitionOf(node) : undefined
             if (!declared || !("external" in declared) || asked.has(declared.external)) return
             asked.add(declared.external)
+            if (declared.external instanceof InstanceDeclaration) return
             const { path: module, name: exported } = declared.external as TiluaDeclaration
             const location = exported === name && resolveExport(analyzer, module, name)
             if (!location || !samePlace(location, target.declaration)) return

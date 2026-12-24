@@ -8,7 +8,8 @@
  *
  * Nothing is built in. A file belongs to the project of the nearest
  * `tilua.config.json`: the type libraries it names, its `paths` aliases, and
- * its sourcemap's instance tree. A file no config covers gets no types at all.
+ * its sourcemap's instance tree. A file no config covers gets no types at all,
+ * but for a Luau one, which always has those of Luau and Roblox.
  *
  * An import is resolved to a file, that file is analyzed the same way, and its
  * exports become the importing file's types. Open documents are read in
@@ -30,6 +31,7 @@ import {
 } from "@tilua/parser"
 import type { TextDocument } from "vscode-languageserver-textdocument"
 import { isLuauFile, LuauWorkspace, pathKey, tiluaRequires, type TiluaRequires } from "@tilua/luau-interop"
+import { defaultLibraries, librariesFor } from "./luau/libraries.js"
 import { openLuau, uriOfModule, type LuauDocument } from "./luau/workspace.js"
 
 export interface Analysis {
@@ -79,6 +81,9 @@ export interface Project {
 }
 
 export interface AnalyzerOptions {
+    /** The type libraries that every Luau file has, by their `index.d.tilua`.
+     *  Those of Luau and Roblox if absent. */
+    readonly luauLibraries?: readonly string[]
     /** Analyze every file against these definitions instead of the ones its
      *  `tilua.config.json` names — for tests and for embedding the server. */
     libs?: readonly Program[]
@@ -91,6 +96,9 @@ export interface AnalyzerOptions {
 
 /** How a listing of a folder's files is keyed, apart from its folders'. */
 const FILES = "\0files:"
+/** How many modules may be analyzed inside each other: far from where the stack
+ *  ends (some 400), and more than nearly any project has. */
+const MAX_CHAIN = 100
 
 /** Names a file may use undeclared: whatever the definitions declare — but a
  *  module library's, which a file imports. */
@@ -243,6 +251,7 @@ export class Analyzer {
     private readonly fixed?: Context
     private readonly openDocument?: (path: string) => TextDocument | undefined
     private readonly deferListing: boolean
+    private readonly luauLibraries?: readonly string[]
     private readonly cache = new Map<string, Analysis>()
     /** Imported modules, by path key. */
     private readonly modules = new Map<string, Module>()
@@ -260,7 +269,7 @@ export class Analyzer {
         readFile: path => analyzer.readFile(path),
         contextOf: path => {
             const { project, libs } = analyzer.contextFor(path)
-            return { config: project.config, libraryFiles: project.libraryFiles, libs, noLib: project.config?.noLib ?? false }
+            return { config: project.config, libraryFiles: librariesFor(analyzer.luauLibraries ?? defaultLibraries(), project.libraryFiles), libs, noLib: project.config?.noLib ?? false }
         },
         exportsAt: path => analyzer.exportsAt(path),
         closureOf: path => analyzer.modules.get(pathKey(path))?.analysis.closure ?? new Map(),
@@ -271,6 +280,7 @@ export class Analyzer {
     constructor(options: AnalyzerOptions = {}) {
         this.openDocument = options.openDocument
         this.deferListing = options.deferListing ?? false
+        this.luauLibraries = options.luauLibraries
         if (options.libs) {
             this.fixed = {
                 project: { fixed: true, problems: [] },
@@ -290,6 +300,7 @@ export class Analyzer {
     }
 
     private getNow(document: TextDocument): Analysis {
+        this.shorten(pathOfUri(document.uri))
         const cached = this.cache.get(document.uri)
         const source = document.getText()
         const same = cached?.version === document.version && cached.source === source
@@ -345,18 +356,34 @@ export class Analyzer {
     /** Analyze a Luau document. What it answers with is good until the sweep
      *  ends, so whoever asks has to be in one. */
     getLuau(document: TextDocument): LuauDocument {
-        return this.sweep(() => openLuau(this.luau, document))
+        return this.sweep(() => {
+            this.shorten(pathOfUri(document.uri))
+            return openLuau(this.luau, document)
+        })
     }
 
     /** The Luau file at `path`, open or not, if there is one. */
     getLuauAt(path: string): LuauDocument | undefined {
         const text = this.readFile(path)
-        return text === undefined ? undefined : this.sweep(() => openLuau(this.luau, { uri: uriOfPath(path), getText: () => text }))
+        if (text === undefined) return undefined
+        return this.sweep(() => {
+            this.shorten(path)
+            return openLuau(this.luau, { uri: uriOfPath(path), getText: () => text })
+        })
     }
 
     /** The analysis of the Luau module at `path`. */
     luauModuleAt(path: string) {
-        return this.sweep(() => this.luau.projectOf(path).analysisAt(path))
+        return this.sweep(() => {
+            this.shorten(path)
+            return this.luau.projectOf(path).analysisAt(path)
+        })
+    }
+
+    /** The globals that the type libraries of the file at `path` declare, some
+     *  of which have no definitions for Luau. */
+    globalsAt(path: string | undefined): readonly string[] {
+        return this.sweep(() => this.contextFor(path).globals)
     }
 
     /** Where the Luau module `id`, which the one at `path` reaches, is. */
@@ -383,7 +410,10 @@ export class Analyzer {
 
     /** What the module at `path` exports, analyzing it if need be. */
     exportsAt(path: string): ModuleExports | undefined {
-        return this.sweep(() => this.inRequest(() => this.exportsOf(path)))
+        return this.sweep(() => {
+            this.shorten(path)
+            return this.inRequest(() => this.exportsOf(path))
+        })
     }
 
     /** Modules completion wanted the exports of and had no time to analyze. */
@@ -480,7 +510,52 @@ export class Analyzer {
             this.stampsThisSweep = undefined
             this.freshThisSweep = undefined
             this.listingsThisSweep = undefined
+            this.heightsThisSweep = undefined
         }
+    }
+
+    /** How many modules, one importing the next, are left to analyze under each
+     *  that was looked at during the sweep going on now. */
+    private heightsThisSweep?: Map<string, number>
+
+    /** A module is analyzed inside the analysis of what imports it, so a long
+     *  enough chain of imports would run out of stack. Before the one at `path`
+     *  is analyzed, this does it for some along the way, deepest first, so that
+     *  no more than `MAX_CHAIN` are ever inside each other. */
+    private shorten(path: string | undefined): void {
+        if (path === undefined || this.request) return
+        const heights = this.heightsThisSweep ??= new Map()
+        if (heights.has(pathKey(path))) return
+        const open = [this.stepInto(path, heights)]
+        while (open.length > 0) {
+            const at = open[open.length - 1]
+            const next = at.links.pop()
+            if (next !== undefined) {
+                const known = heights.get(pathKey(next))
+                if (known === undefined) open.push(this.stepInto(next, heights))
+                else at.height = Math.max(at.height, known + 1)
+                continue
+            }
+            open.pop()
+            if (at.height >= MAX_CHAIN) {
+                this.inRequest(() => this.exportsOf(at.path))
+                at.height = 0
+            }
+            heights.set(at.key, at.height)
+            const parent = open.at(-1)
+            if (parent) parent.height = Math.max(parent.height, at.height + 1)
+        }
+    }
+
+    private stepInto(path: string, heights: Map<string, number>): { path: string; key: string; links: string[]; height: number } {
+        const key = pathKey(path)
+        // Where it is met again, in a circle, it counts for nothing.
+        heights.set(key, 0)
+        const module = this.modules.get(key)
+        const isReady = module && module.analysis.source === this.readFile(path)
+            && this.contextFor(path).project === module.analysis.project && this.unchanged(module.analysis.closure)
+        const links = isReady ? [] : isLuauFile(path) ? [...this.luau.projectOf(path).linksOf(path)] : this.linksOf(path)
+        return { path, key, links, height: 0 }
     }
 
     private stamp(path: string): { mtimeMs: number; size: number } {

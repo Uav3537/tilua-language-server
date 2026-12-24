@@ -161,7 +161,7 @@ check("the type error is among them",
     notify("textDocument/didOpen", { textDocument: { uri: luau, languageId: "luau", version: 1, text } })
     const at = (line: number, character: number) => ({ textDocument: { uri: luau }, position: { line, character } })
     const wrote = await request("tilua/hover", { ...at(2, 6), depth: 0 })
-    check("luau: hover", wrote.result?.contents?.value, "```luau\nfunction twice(n: number): number\n```")
+    check("luau: hover", wrote.result?.contents?.value, "```luau-hover\nfunction twice(n: number): number\n```")
     const declared = await request("textDocument/definition", at(2, 6))
     check("luau: definition", declared.result?.range?.start, { line: 1, character: 13 })
     const offered = await request("textDocument/completion", { ...at(2, 4), context: { triggerKind: 2, triggerCharacter: "." } })

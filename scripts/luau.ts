@@ -7,7 +7,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os"
 import { dirname, join, relative } from "node:path"
 import { pathToFileURL } from "node:url"
-import type { Location, Position, WorkspaceEdit } from "vscode-languageserver"
+import type { Location, Position, Range, WorkspaceEdit } from "vscode-languageserver"
 import { TextDocument } from "vscode-languageserver-textdocument"
 import { Analyzer, pathKey, pathOfUri } from "../src/analysis.js"
 import { diagnostics as tiluaDiagnostics } from "../src/features/diagnostics.js"
@@ -15,11 +15,14 @@ import { hover as tiluaHover } from "../src/features/hover.js"
 import { importCompletion, importDefinition } from "../src/features/imports.js"
 import { completion as tiluaCompletion } from "../src/features/completion.js"
 import { completion } from "../src/luau/completion.js"
+import { hover } from "../src/luau/hover.js"
+import { defaultLibraries } from "../src/luau/libraries.js"
 import { inlayHints } from "../src/luau/inlayHints.js"
+import { quickFixes } from "../src/features/quickFixes.js"
 import { prepareRename as tiluaPrepareRename, references as tiluaReferences, rename as tiluaRename } from "../src/features/rename.js"
 import { semanticTokens } from "../src/luau/semanticTokens.js"
 import { semanticTokensLegend } from "../src/features/semanticTokens.js"
-import { definition, diagnostics, documentSymbols, highlights, hover, prepareRename, references, rename, signatureHelp } from "../src/luau/features.js"
+import { definition, diagnostics, documentSymbols, highlights, prepareRename, references, rename, signatureHelp } from "../src/luau/features.js"
 
 let passed = 0
 const failures: string[] = []
@@ -39,7 +42,7 @@ const HOST = {
 }
 
 /** A project of files, and the open document that has the cursor. */
-function project(files: Record<string, string>, config: Record<string, unknown> = {}) {
+function project(files: Record<string, string>, config: Record<string, unknown> = {}, luauLibraries: readonly string[] = []) {
     const folder = join(root, String(count++))
     const open = new Map<string, TextDocument>()
     let cursor: Position = { line: 0, character: 0 }
@@ -62,7 +65,7 @@ function project(files: Record<string, string>, config: Record<string, unknown> 
         main = document(path, text)
         cursor = main.positionAt(at)
     }
-    const analyzer = new Analyzer({ openDocument: path => open.get(pathKey(path)) })
+    const analyzer = new Analyzer({ openDocument: path => open.get(pathKey(path)), luauLibraries })
     const ask = <T>(f: () => T): T => analyzer.sweep(f)
     const place = (l: Location): string => {
         const path = pathOfUri(l.uri)!
@@ -74,7 +77,7 @@ function project(files: Record<string, string>, config: Record<string, unknown> 
         analyzer, folder, main, cursor, document, write, place,
         hover: (depth = 0) => ask(() => hover(analyzer.getLuau(main), cursor, depth)),
         hoverText: (depth = 0) => ask(() => (hover(analyzer.getLuau(main), cursor, depth)?.contents as { value: string } | undefined)?.value)
-            ?.replace(/^```luau\n|\n```(?=\n|$)/g, ""),
+            ?.replace(/^```luau-hover\n|\n```(?=\n|$)/g, ""),
         definition: () => ask(() => { const d = definition(analyzer, analyzer.getLuau(main), cursor); return d && place(d) }),
         references: (declaration = true) => ask(() => references(analyzer, analyzer.getLuau(main), cursor, declaration).map(place).sort()),
         rename: (name: string) => ask((): Record<string, string> | string | null => {
@@ -100,9 +103,9 @@ const one = (source: string, files: Record<string, string> = {}) => project({ "m
 // One file
 // ------------------------------------------------------------
 
-check("hover: a local", one("local answer = 42\nprint(ans‸wer)").hoverText(), "answer: number")
+check("hover: a local", one("local answer = 42\nprint(ans‸wer)").hoverText(), "local answer: number")
 check("hover: where it is declared", one("local ans‸wer: number = 42").hoverText(), "local answer: number")
-check("hover: a narrowed type", one("local a: string? = nil\nif a then print(‸a) end").hoverText(), "a: string")
+check("hover: a narrowed type", one("local a: string? = nil\nif a then print(‸a) end").hoverText(), "local a: string")
 check("hover: a function and its docs", one("--- Adds.\n--- @param a -- first\nlocal function add(a: number, b: number): number return a + b end\nad‸d(1, 2)").hoverText(),
     "function add(a: number, b: number): number\n\nAdds.\n\n- `a` — first")
 check("hover: an alias, and what it stands for", (() => {
@@ -110,7 +113,7 @@ check("hover: an alias, and what it stands for", (() => {
     return [p.hoverText(), p.hover()!.canExpand, p.hoverText(1), p.hover(1)!.canExpand]
 })(), ["local p: Point", true, "local p: { x: number }", false])
 check("hover: a type", one("type Point = { x: number }\nlocal p: Poi‸nt").hoverText(), "type Point = { x: number }")
-check("hover: a class of the host", one("local p: Pa‸rt").hoverText(), "class Part")
+check("hover: a class of the host", one("local p: Pa‸rt").hoverText(), "class Part\n    Name: string\n    function Destroy(): ()\nend")
 check("hover: a global of the host", one("local p = new‸Part()").hoverText(), "function newPart(): Part\n\nMakes a part.")
 check("hover: nothing on an operator or a gap", [one("local a = 1 ‸+ 2").hover(), one("local a: ‸ number").hover()], [null, null])
 
@@ -151,7 +154,7 @@ check("outline", (() => { const p = one("‸local a = 1\nlocal function f() loca
 {
     const problems = (source: string, path = "main.luau", config?: Record<string, unknown>) => {
         const p = project({ [path]: `‸${source}` }, config)
-        return p.analyzer.sweep(() => diagnostics(p.analyzer.getLuau(p.main)).map(d => [d.range.start.line, d.code, d.severity]))
+        return p.analyzer.sweep(() => diagnostics(p.analyzer, p.analyzer.getLuau(p.main)).filter(d => d.code !== "unused").map(d => [d.range.start.line, d.code, d.severity]))
     }
     check("errors: syntax", problems("local a = 1\nlocal b = = 1"), [[1, "syntax", 1]])
     check("errors: types, by how strict the file is", ["", "--!nonstrict", "--!strict", "--!nocheck"].map(mode => problems(`${mode}\nlocal a: number = 'text'`)),
@@ -236,7 +239,7 @@ check("colours: a file with errors", tokens('local a = = 1\nprint(a)\nlocal s = 
         "declare:keyword extern:keyword type:keyword A:class.declaration extends:keyword Part:class with:keyword x:property.declaration number:type.defaultLibrary "
         + "m:method.declaration a:parameter.declaration A:class declare:keyword f:function.declaration a:parameter.declaration A:class number:type.defaultLibrary declare:keyword g:variable.declaration A:class")
     const p = project({ "types.d.luau": `‸${source}`, "bad.d.luau": "declare = 1" })
-    const problems = (d: TextDocument) => p.analyzer.sweep(() => diagnostics(p.analyzer.getLuau(d)).length)
+    const problems = (d: TextDocument) => p.analyzer.sweep(() => diagnostics(p.analyzer, p.analyzer.getLuau(d)).length)
     check("a definition file has its own syntax", [problems(p.main), problems(p.document("bad.d.luau", "declare = 1")) > 0], [0, true])
     const large = p.document("large.d.luau", "declare function f(a: number): number\n".repeat(20000))
     check("a definition file can be large", problems(large), 0)
@@ -246,7 +249,7 @@ check("a document that is no file", (() => {
     const text = (t: string, v: number) => TextDocument.create("untitled:Untitled-1", "luau", v, t)
     const at = (d: TextDocument) => analyzer.sweep(() => (hover(analyzer.getLuau(d), { line: 0, character: 6 })?.contents as { value: string }).value)
     return [at(text("local a = 1", 1)), at(text("local a = 'b'", 2))]
-})(), ["```luau\nlocal a: number\n```", "```luau\nlocal a: string\n```"])
+})(), ["```luau-hover\nlocal a: number\n```", "```luau-hover\nlocal a: string\n```"])
 
 // ------------------------------------------------------------
 // Luau modules that require each other
@@ -297,7 +300,7 @@ check("rename: in every file", project({ "lib.luau": LIB.replace("twice", "twi�
     p.write("lib.luau", LIB)
     const made = p.hoverText()
     rmSync(join(p.folder, "lib.luau"))
-    check("a file that comes and goes", [before, made, p.hoverText()], ["twice: unknown", TWICE, "twice: unknown"])
+    check("a file that comes and goes", [before, made, p.hoverText()], ["(property) twice: unknown", TWICE, "(property) twice: unknown"])
 }
 
 // ------------------------------------------------------------
@@ -533,7 +536,299 @@ for (const order of [["a.luau", "b.tilua"], ["b.tilua", "a.luau"]]) {
     })
     const before = p.hoverText()
     p.document("base.luau", "return { base = function(): string return '' end }", 2)
-    check("a change goes through both languages", [before, p.hoverText()], ["price: number", "price: string"])
+    check("a change goes through both languages", [before, p.hoverText()], ["(property) price: number", "(property) price: string"])
+}
+
+{
+    const defs = (text: string) => ({ "node_modules/@tilua-types/host/index.d.luau": text })
+    const ROBLOX = defs(`--#METADATA#{"CREATABLE_INSTANCES": ["Part"], "SERVICES": ["Players"]}
+declare extern type EnumItem with end
+declare extern type EnumMaterial extends EnumItem with end
+declare extern type EnumMaterial_INTERNAL with
+    Wood: EnumMaterial
+    Slate: EnumMaterial
+end
+declare Enum: { Material: EnumMaterial_INTERNAL }
+declare extern type Instance with
+    Name: string
+    function IsA(self, className: string): boolean
+    function GetPropertyChangedSignal(self, name: string): ()
+end
+declare extern type Part extends Instance with
+    Material: EnumMaterial
+end
+declare extern type Players extends Instance with end
+declare extern type DataModel extends Instance with
+    function GetService(self, name: string): Instance
+end
+declare extern type Vector3 with
+    X: number
+end
+declare Instance: { new: (className: string) -> Part }
+declare game: DataModel
+declare function paint(material: EnumMaterial?): ()
+`)
+    const labels = (source: string, trigger?: string) => one(source, ROBLOX).labels(trigger)
+    check("strings: classes that can be made", labels('Instance.new("‸")', '"'), ["Part"])
+    check("strings: services", labels('game:GetService("‸")', '"'), ["Players"])
+    check("strings: classes", labels('game:IsA("‸")', '"').sort(), ["DataModel", "Instance", "Part", "Players"])
+    check("strings: properties", labels('Instance.new("Part"):GetPropertyChangedSignal("‸")', '"').sort(), ["Material", "Name"])
+    check("strings: of `type` and `typeof`", ["type", "typeof"].map(f => { const l = labels(`local x: any = 1\nif ${f}(x) == "‸" then end`, '"'); return ["table", "Vector3", "Instance", "Part"].map(n => l.includes(n)) }),
+        [[true, false, false, false], [true, true, true, false]])
+    check("strings: nothing for a method of something else", labels('local t = { IsA = function(self, n: string) end }\nt:IsA("‸")', '"'), [])
+    const enums = (source: string) => labels(source).filter(l => l.startsWith("Enum."))
+    const both = ["Enum.Material.Wood", "Enum.Material.Slate"]
+    check("enums: where one is assigned, compared or passed",
+        ["p.Material = ‸", "p.Material = Wo‸", "if p.Material == ‸ then end", "paint(‸)", "print(‸)"].map(s => enums(`local p = Instance.new("Part")\n${s}`)), [both, both, both, both, []])
+
+    const said = (source: string, files: Record<string, string> = ROBLOX) => {
+        const p = one(`‸${source}`, files)
+        return p.analyzer.sweep(() => diagnostics(p.analyzer, p.analyzer.getLuau(p.main)))
+    }
+    const messages = (source: string, files?: Record<string, string>) => said(source, files).map(d => `${d.range.start.line + 1}:${d.range.start.character + 1}: ${d.message}`)
+    const fixed = (source: string, files?: Record<string, string>) => {
+        const document = TextDocument.create("file:///a.luau", "luau", 1, source)
+        return quickFixes(document.uri, said(source, files)).map(a => TextDocument.applyEdits(document, a.edit!.changes![document.uri]))
+    }
+    check("unused: locals, parameters and functions", messages("local a, _b = 1, 2\nlocal function f(x) end\nfor i = 1, 2 do end"),
+        ["1:7: 'a' is declared but never used", "2:16: 'f' is declared but never used", "2:18: 'x' is declared but never used", "3:5: 'i' is declared but never used"])
+    check("unused: not what a type uses, is exported, or a file with errors", [
+        messages('local M = require("./m")\nlocal T = {}\nexport type A = M.B\nexport type C = typeof(T)', { ...ROBLOX, "m.luau": "export type B = number\nreturn {}" }),
+        messages("export const a = 1"), said("local a = 1\nlocal = ").filter(d => d.code === "unused").length,
+    ], [[], [], 0])
+    check("globals: one that nothing declares", messages("prnt(1)\nmine = 1\nprint(mine)"), ["1:1: 'prnt' is not declared. Did you mean 'print'?"])
+    check("globals: those of a .luaurc", messages("extra(1)", { ...ROBLOX, ".luaurc": '{ "globals": ["extra"], }' }), [])
+    check("globals: those that only tilua's definitions have", messages("newPart()\ngone()", { ...ROBLOX, "node_modules/@tilua-types/host/index.d.tilua": "declare function newPart(): void\n" }), ["2:1: 'gone' is not declared"])
+    check("globals: nothing without a host", (() => { const p = project({ "main.luau": "‸gone()" }, { types: [] }); return p.analyzer.sweep(() => diagnostics(p.analyzer, p.analyzer.getLuau(p.main)).length) })(), 0)
+    check("fixes: spelling, a service and a module", [fixed("prnt(1)"), fixed('Instance.new("Part").Nmae = "a"'), fixed("print(Players)"), fixed("print(shop)", { ...ROBLOX, "shop.luau": "return 1" })], [
+        ["print(1)"], ['Instance.new("Part").Name = "a"'], ['local Players = game:GetService("Players")\n\nprint(Players)'], ['local shop = require("./shop")\n\nprint(shop)'],
+    ])
+
+    check("hover: a method is without its self", [one('game:Get‸Service("Players")', ROBLOX).hoverText(), one("local M = {}\nfunction M:f‸(a: number): string return '' end").hoverText()],
+        ["function GetService(name: string): Instance", "function f(a: number): string"])
+    check("hover: a field of a type", one("type A = { a: number, b‸: string }").hoverText(), "(property) b: string")
+    check("hover: a type of the language", one("local a: num‸ber").hoverText(), "type number")
+    check("hover: several values", [one("local function f(a, ..‸.: string) end").hoverText(), one("local function f(...: string) print(.‸..) end").hoverText(), one("print(.‸..)").hoverText()],
+        ["(parameter) ...: string", "(parameter) ...: string", "(parameter) ...: any"])
+    check("hover: a module", one('local s = require("./sh‸op")', { "shop.luau": "return { price = 1 }" }).hoverText(), "module: { price: number }\n\n`shop.luau`")
+
+    const hovered = (source: string, files?: Record<string, string>) => one(source, files).hoverText()
+    check("hover: what declares a variable", [
+        hovered("const a = { x = 1 }\nprint(‸a)"), hovered("local function f(a: number) print(‸a) end"), hovered("for i = 1, 2 do print(‸i) end"),
+        hovered("for ‸k in {} :: { [string]: number } do end"), hovered("count = 1\nprint(‸count)"), hovered("local T = {}\nfunction T:m() print(se‸lf) end"),
+        hovered("local a = 1\ntype A = typeof(‸a)"), hovered("local t = { ‸a = 1 }"), hovered("if const n = 1 then print(‸n) end"), hovered("print(‸game)", ROBLOX),
+    ], ["const a: { x: number }", "(parameter) a: number", "(loop variable) i: number", "(loop variable) k: string", "(global) count: number", "(parameter) self: { m: (self: ...) -> () }",
+        "local a: number", "(property) a: number", "const n: number", "(global) game: DataModel"])
+    check("hover: type parameters", [hovered("type A<‸T> = { T }"), hovered("type A<T> = { ‸T }"), hovered("local function f<‸T...>(...: T...) end")],
+        ["(type parameter) T", "(type parameter) T", "(type parameter) T..."])
+    check("hover: a class says what it adds", [hovered("local p: Pa‸rt", ROBLOX), hovered("local p: Pla‸yers", ROBLOX)],
+        ["class Part extends Instance\n    Material: EnumMaterial\nend", "class Players extends Instance"])
+    const DECLARED = "type Size = { x: number }\n--- A box.\n--- @deprecated 2 -- Old.\ndeclare extern type Box extends Thing with\n    size: Size\n    function Open(self, by: number): boolean\nend\ndeclare extern type Thing with\nend\ndeclare function box(): Box\n"
+    const declared = (at: string) => project({ "types.d.luau": DECLARED.replace(at.replace("‸", ""), at) })
+    check("hover: a definition file", ["Bo‸x extends", "‸size:", "O‸pen", "Th‸ing with\n    size", "‸Size\n    f", "function b‸ox", "(): B‸ox"].map(at => declared(at).hoverText()), [
+        "class Box extends Thing\n    size: Size\n    function Open(by: number): boolean\nend\n\n**Deprecated** — Old.\n\nA box.",
+        "(property) size: Size", "function Open(by: number): boolean", "class Thing", "type Size = { x: number }", "function box(): Box",
+        "class Box extends Thing\n    size: Size\n    function Open(by: number): boolean\nend\n\n**Deprecated** — Old.\n\nA box.",
+    ])
+    check("definition: in a definition file", declared("(): B‸ox").definition(), "types.d.luau:4:Box")
+    check("outline: a definition file", (() => { const p = declared("‸type"); return p.analyzer.sweep(() => documentSymbols(p.analyzer.getLuau(p.main)).map(s => [s.name, s.detail, s.children?.map(c => c.name)])) })(),
+        [["Size", null, null], ["Box", "extends Thing", ["size", "Open"]], ["Thing", null, null], ["box", null, null]])
+    check("outline: types", (() => { const p = one("‸local function f(a: number): string return '' end\ntype P = { x: number }\nlocal a = 1"); return p.analyzer.sweep(() => documentSymbols(p.analyzer.getLuau(p.main)).map(s => s.detail)) })(),
+        ["(a: number) -> string", "{ x: number }", null])
+
+    const OLD = defs(`--- @deprecated 2 -- Slow.
+@[deprecated { use = "task.wait" }]
+declare function wait(): ()
+declare task: { wait: () -> () }
+declare extern type Part with
+    @[deprecated { use = "Part.Color" }]
+    BrickColor: number
+    Color: number
+    @[deprecated { use = "Part.Color" }]
+    function paint(self): ()
+end
+declare extern type Old with
+end
+declare part: Part
+`)
+    const deprecated = (source: string, files = OLD) => said(source, files).filter(d => d.code === "deprecated").map(d => [d.range.start.line + 1, d.message])
+    check("deprecated: a global, a field and a method", [deprecated("wait()\npart.BrickColor = 1\npart:paint()")], [[
+        [1, "'wait' is deprecated. Use 'task.wait' instead. Slow."], [2, "'BrickColor' is deprecated. Use 'Part.Color' instead"], [3, "'paint' is deprecated. Use 'Part.Color' instead"],
+    ]])
+    check("deprecated: what a file declares, but not its declaration or a copy", deprecated("local M = {}\n--- @deprecated 1 -- No.\nfunction M.old() end\nlocal copy = M.old\ncopy()\nreturn M"), [[4, "'old' is deprecated: No."]])
+    check("deprecated: of another module, and a type", deprecated('local lib = require("./lib")\nlib.old()\nlocal a: lib.T = 1\nprint(a)', {
+        ...OLD, "lib.luau": "local M = {}\n--- @deprecated 1\nfunction M.old() end\n--- @deprecated 1\nexport type T = number\nreturn M",
+    }), [[2, "'old' is deprecated"], [3, "'lib.T' is deprecated"]])
+    check("deprecated: not under --!nocheck", deprecated("--!nocheck\nwait()"), [])
+    check("deprecated: the fix, where it is of the same kind", [fixed("wait()", OLD), fixed("part.BrickColor = 1", OLD), fixed("part:paint()", OLD)], [["task.wait()"], ["part.Color = 1"], []])
+    const tagged = (source: string) => { const p = one(source, OLD); return p.analyzer.sweep(() => completion(p.analyzer, p.analyzer.getLuau(p.main), p.cursor).filter(i => i.tags).map(i => i.label).sort()) }
+    check("deprecated: in completion", [tagged("part.‸"), tagged("‸")], [["BrickColor", "paint"], ["wait"]])
+
+    const dead = (source: string) => said(source, {}).filter(d => d.code === "unreachable").map(d => [d.range.start.line + 1, d.range.end.line + 1])
+    check("unreachable: after what always leaves", [
+        dead("local function f(a)\nif a then return 1 else error('') end\nprint(1)\nprint(2)\nend"), dead("do return end\ndo return end\nprint(1)"), dead("while true do task.wait() end\nprint(1)"),
+    ], [[[3, 4]], [[2, 3]], [[2, 2]]])
+    check("unreachable: nothing after what may go on", [
+        dead("local function f(a) if a then return end print(1) end"), dead("while true do if x then break end end\nprint(1)"), dead("for i = 1, 2 do return end\nprint(1)"), dead("local error = print\nerror(1)\nprint(1)"),
+    ], [[], [], [], []])
+    check("unused: a type", messages("type A = number\ntype B = number\nexport type C = B\ntype _D = B"), ["1:6: 'A' is declared but never used"])
+
+    const inserted = (source: string, name: string) => { const p = one(source, ROBLOX); return p.analyzer.sweep(() => completion(p.analyzer, p.analyzer.getLuau(p.main), p.cursor).find(i => i.label === name)?.insertText ?? null) }
+    check("completion: the call of a method", [
+        inserted("game:Get‸", "GetService"), inserted("game:Get‸('a')", "GetService"), inserted("math.‸", "floor"), inserted("local f: (number) -> number = math.‸", "floor"), inserted("game.‸", "Name"),
+    ], ["GetService($0)", null, "floor($0)", null, null])
+    check("completion: keys in brackets", labels('local t = { a = 1, ["b c"] = 2 }\nprint(t["‸"])', '"'), ["a", "b c"])
+    check("completion: directives", [labels("--!‸", "!"), labels("--!strict\n--!‸", "!"), labels("local a = 1\n--!‸", "!"), labels("print(1)!‸", "!")],
+        [["--!strict", "--!nonstrict", "--!nocheck", "--!native", "--!optimize"], ["--!native", "--!optimize"], [], []])
+    const applied = (source: string, name: string) => {
+        const p = one(source)
+        const found = p.analyzer.sweep(() => completion(p.analyzer, p.analyzer.getLuau(p.main), p.cursor)).find(i => i.label === name)
+        return found?.textEdit ? TextDocument.applyEdits(p.main, [found.textEdit as { range: Range; newText: string }]).split("\n")[0] : null
+    }
+    const F = "\nlocal function f(first: number, second: string, ...) end"
+    check("completion: doc tags", [
+        labels(`--- @‸${F}`).slice(0, 2), labels("--- @‸\nlocal a = 1").includes("@param"), labels("local M = {}\n--[=[\n    @‸\n]=]\nfunction M:f(a) end").includes("@param"),
+        labels(`-- @‸${F}`), labels(`print(1) --- a @‸${F}`), labels(`--- @yields\n--- @‸${F}`).includes("@yields"),
+    ], [["@param", "@return"], false, true, [], [], false])
+    check("completion: the parameters that are not documented", [
+        labels(`--- @param first -- a\n--- @param ‸${F}`), labels("local M = {}\n--[=[\n    @param ‸\n]=]\nfunction M:f(a) end"), labels("--- @param ‸\nlocal f = function(b) end"),
+    ], [["second", "..."], ["a"], ["b"]])
+    check("completion: what a tag writes", [applied(`--- @par‸${F}`, "@param"), applied(`--- @par‸ first -- a${F}`, "@param"), applied(`--- @param fi‸${F}`, "first"), applied(`--- @param ‸ -- a${F}`, "first")],
+        ["--- @param $0", "--- @param first -- a", "--- @param first -- ", "--- @param first -- a"])
+}
+
+{
+    const node = (name: string, className: string, filePaths: string[] = [], children: object[] = []) => ({ name, className, filePaths, children })
+    const map = (extra: object[] = []) => JSON.stringify(node("game", "DataModel", [], [
+        node("ReplicatedStorage", "ReplicatedStorage", [], [
+            node("Shop", "ModuleScript", ["out/Shop.luau"]), node("main", "ModuleScript", ["out/main.luau"], [node("Part", "Part")]), node("Big Gun", "Part"), ...extra,
+        ]),
+        node("Workspace", "Workspace", [], [node("Gate", "Part")]),
+    ]))
+    const files = (main: string): Record<string, string> => ({
+        "src/main.luau": main, "src/Shop.luau": "return 1", "map.json": map(),
+        "node_modules/@tilua-types/host/index.d.luau": `declare extern type Instance with
+    Name: string
+    Parent: Instance?
+    function FindFirstChild(self, name: string): Instance?
+    function WaitForChild(self, name: string): Instance
+    function GetService(self, name: string): Instance
+end
+declare extern type Part extends Instance with
+    Anchored: boolean
+end
+declare extern type LuaSourceContainer extends Instance with end
+declare extern type ModuleScript extends LuaSourceContainer with end
+declare extern type ReplicatedStorage extends Instance with end
+declare extern type Workspace extends Instance with end
+declare extern type DataModel extends Instance with
+    Workspace: Workspace
+end
+declare script: LuaSourceContainer
+declare game: DataModel
+declare workspace: Workspace
+`,
+    })
+    const config = { output: "files", rootDir: "src", outDir: "out", sourceMap: "map.json" }
+    const at = (main: string, more: Record<string, string> = {}) => project({ ...files(main), ...more }, config)
+    const hovers = (...sources: string[]) => sources.map(s => at(s).hoverText())
+    check("instances: from the script", hovers("print(script.Pa‸rent)", "print(script.Parent.Sh‸op)", "print(script.Pa‸rt)", 'local p‸ = script:FindFirstChild("Part")', "print(script.Parent.Go‸ne)"),
+        ["(property) Parent: ReplicatedStorage", "(property) Shop: ModuleScript", "(property) Part: Part", "local p: Part?", "(property) Gone: unknown"])
+    check("instances: from the top", hovers("print(workspace.Ga‸te)", "print(game.Workspace.Ga‸te)", 'local s = game:GetService("ReplicatedStorage")\nprint(s.Sh‸op)', 'local g‸ = game.ReplicatedStorage:WaitForChild("Big Gun")'),
+        ["(property) Gate: Part", "(property) Gate: Part", "(property) Shop: ModuleScript", "local g: Part"])
+    check("instances: services, with a sourcemap or without one", [config, {}].map(c => project({ ...files("print(game.Pla‸yers.LocalPlayer)"),
+        "node_modules/@tilua-types/host/index.d.luau": '--#METADATA#{"SERVICES": ["Players"]}\n' + files("")["node_modules/@tilua-types/host/index.d.luau"] + "declare extern type Players extends Instance with end\n",
+    }, c).hoverText()), ["(property) Players: Players", "(property) Players: Players"])
+    check("instances: completion has them first", (() => {
+        const p = at("script.Parent.‸")
+        return p.analyzer.sweep(() => completion(p.analyzer, p.analyzer.getLuau(p.main), p.cursor, ".")).sort((a, b) => a.sortText! < b.sortText! ? -1 : 1).slice(0, 3).map(i => i.label)
+    })(), ["Shop", "main", "Name"])
+    check("instances: names in a string", at('script.Parent:WaitForChild("‸")').labels('"'), ["Shop", "main", "Big Gun"])
+    check("instances: their scripts", [at("print(script.Parent.Sh‸op)").definition(), at("print(workspace.Ga‸te)").definition()], ["src/Shop.luau:1:", null])
+    check("instances: references, and no rename", [
+        at("print(script.Parent.Sh‸op)\nlocal s = game.ReplicatedStorage\nprint(s.Shop)", { "src/b.luau": "print(game.ReplicatedStorage.Shop)" }).references(),
+        at("print(script.Parent.Sh‸op)").rename("a"),
+    ], [["src/b.luau:1:Shop", "src/main.luau:1:Shop", "src/main.luau:3:Shop"], null])
+    check("instances: nothing is wrong with what a build does not know of", (() => {
+        const p = at("‸script.Part.Parent = workspace\nscript.Part.Parent = nil\nprint(script.Parent.Gone.More, workspace.Any)")
+        return p.analyzer.sweep(() => diagnostics(p.analyzer, p.analyzer.getLuau(p.main)).map(d => d.message))
+    })(), [])
+    const lost = (source: string, extra: Record<string, string> = {}) => {
+        const p = at(source, extra)
+        return [p.analyzer.sweep(() => diagnostics(p.analyzer, p.analyzer.getLuau(p.main)).filter(d => d.code === "missing-module").map(d => d.message)), p.hoverText()]
+    }
+    check("instances: a module that the sourcemap does not have", [
+        lost('local a‸ = require("@game/ReplicatedStorage/Gone")'), lost("local a = require(script.Parent.Gone)\nprint(‸a)"), lost('local a = require("./Go‸ne")'),
+        lost('local a‸ = require(game:GetService("ReplicatedStorage"):WaitForChild("Gone"))'),
+    ], [
+        [["'@game/ReplicatedStorage/Gone' does not exist in the sourcemap"], "local a\n\n'@game/ReplicatedStorage/Gone' does not exist in the sourcemap"],
+        [["'script.Parent.Gone' does not exist in the sourcemap"], "local a\n\n'script.Parent.Gone' does not exist in the sourcemap"],
+        [["'./Gone' does not exist"], "module\n\n'./Gone' does not exist"],
+        [["'game:GetService(\"ReplicatedStorage\"):WaitForChild(\"Gone\")' does not exist in the sourcemap"], "local a\n\n'game:GetService(\"ReplicatedStorage\"):WaitForChild(\"Gone\")' does not exist in the sourcemap"],
+    ])
+    check("instances: a module whose file is not on disk, or that is not certain", [
+        lost('local a‸ = require("@game/ReplicatedStorage/Built")', { "map.json": map([node("Built", "ModuleScript", ["out/Built.luau"])]) }),
+        lost("local function f(m) local a‸ = require(m) end"), lost('local a‸ = require("@lune/fs")'), lost('local a‸ = require("./Shop")')[0],
+    ], [[[], "local a\n\n'@game/ReplicatedStorage/Built' is in the sourcemap, but its file 'out/Built.luau' does not exist"], [[], "local a: unknown"], [[], "local a: unknown"], []])
+    check("instances: a sourcemap that changes", (() => {
+        const p = at("local n = script.Parent.New\nprint(n‸)", { "src/user.tilua": 'import { it } from "./lib"\nprint(it)\n', "src/lib.luau": "return { it = game.ReplicatedStorage.New }" })
+        const before = p.hoverText()
+        p.write("map.json", map([node("New", "Part")]))
+        return [before, p.hoverText()]
+    })(), ["local n: unknown", "local n: Part"])
+}
+
+{
+    const promise = "export type P<T> = { andThen: <U>(self: P<T>, f: (T) -> U) -> P<U> }\nlocal M = {}\nfunction M.resolve<T>(v: T): P<T> return nil :: any end\nM.one = M.resolve(1)\nreturn M"
+    const p = one('local p = require("./p")\nlocal a‸ = p.one:andThen(function(n: number) return "a" end):andThen(function(s: string) return true end)', { "p.luau": promise })
+    const main = p.document("main.tilua", 'import { one } from "./p"\nconst a: number = one:andThen(n => "x")\n')
+    check("a value of a generic type that reaches itself", [p.hoverText(), p.problems(main).length], ["local a: P<boolean>", 1])
+}
+
+{
+    const files = (at: "luau" | "tilua") => ({
+        "lib.luau": `local M = {}\nM.${at === "luau" ? "va‸lue" : "value"} = 1\nreturn M\n`,
+        "reader.luau": 'local l = require("./lib")\nprint(l.value)\n',
+        "user.tilua": `import { value } from "./lib"\nprint(${at === "tilua" ? "va‸lue" : "value"})\n`,
+    })
+    check("references: of a field that is assigned", project(files("luau")).references(), ["lib.luau:2:value", "reader.luau:2:value", "user.tilua:1:value", "user.tilua:2:value"])
+    check("rename: a field that is assigned", project(files("luau")).rename("other"), {
+        "lib.luau": "local M = {}\nM.other = 1\nreturn M\n", "reader.luau": 'local l = require("./lib")\nprint(l.other)\n', "user.tilua": 'import { other } from "./lib"\nprint(other)\n',
+    })
+    const p = project(files("tilua"))
+    check("references: of one, from tilua", p.analyzer.sweep(() => tiluaReferences(p.analyzer, p.analyzer.get(p.main), p.cursor, true)).map(p.place).sort(),
+        ["lib.luau:2:value", "reader.luau:2:value", "user.tilua:1:value", "user.tilua:2:value"])
+}
+{
+    // Analyzed one inside the other, this many run out of stack.
+    const count = 1200
+    const files: Record<string, string> = {}
+    for (let i = 0; i < count; i++) {
+        if (i % 2) files[`m${i}.tilua`] = `import { v as w } from "./m${i - 1}"\nexport const v = w\n`
+        else files[`m${i}.luau`] = i ? `local M = require("./m${i - 1}")\nreturn { v = M.v }\n` : "return { v = 1 }\n"
+    }
+    const p = project({ ...files, "main.luau": `local m = require("./m${count - 1}")\nprint(m.‸v)\n` })
+    const before = p.hoverText()
+    p.document("m0.luau", "return { v = 'a' }\n", 2)
+    check("a long chain of imports", [before, p.hoverText()], ["(property) v: number", "(property) v: string"])
+}
+
+{
+    // Every Luau file has Luau and Roblox, whatever the config says.
+    const libraries = defaultLibraries()
+    const messages = (p: ReturnType<typeof project>) => p.analyzer.sweep(() => diagnostics(p.analyzer, p.analyzer.getLuau(p.main)).map(d => d.message))
+    const SOURCE = 'local part‸ = Instance.new("Part")\npart.Anchored = true\ntask.wait(1)\nprint(part, workspace.Gravity, buffer.create(1), gone)'
+    const none = project({ "main.luau": SOURCE }, { types: [] }, libraries)
+    check("always: Roblox and Luau, without a type library", [none.hoverText(), messages(none)], ["local part: Part", ["'gone' is not declared"]])
+    const bare = new Analyzer()
+    const document = TextDocument.create("untitled:Untitled-1", "luau", 1, SOURCE.replace("‸", ""))
+    check("always: in a document without a project", bare.sweep(() => (hover(bare.getLuau(document), { line: 0, character: 6 })?.contents as { value: string }).value), "```luau-hover\nlocal part: Part\n```")
+    check("always: what the project has goes first", project({ "main.luau": "local a = newPart()\nprint(a.Na‸me, workspace)" }, {}, libraries).hoverText(), "(property) Name: string")
+    const own = { "node_modules/@tilua-types/roblox/package.json": JSON.stringify({ name: "@tilua-types/roblox", version: "1.0.0", tilua: { types: "index.d.tilua" } }),
+        "node_modules/@tilua-types/roblox/index.d.tilua": "declare mine: number\n", "node_modules/@tilua-types/roblox/index.d.luau": "declare mine: number\n" }
+    check("always: the project's own version in place of the default", messages(project({ ...own, "main.luau": "‸print(mine, workspace)" }, { types: ["roblox"] }, libraries)), ["'workspace' is not declared"])
+    const luauInTilua = project({ "lib.luau": "return { part = workspace, n = 1 }", "main.tilua": '‸import { part, n } from "./lib"\nconst a: string = n\nprint(part, a)\n' }, { types: ["host"] }, libraries)
+    check("always: a tilua file does not get those types", luauInTilua.tiluaHover(luauInTilua.main, 0, 10)?.split("\n")[0], "(import) part: unknown")
 }
 
 rmSync(root, { recursive: true, force: true })

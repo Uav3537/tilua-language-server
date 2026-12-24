@@ -6,8 +6,8 @@
  * - a Roblox service adds `local Players = game:GetService("Players")`.
  */
 import { CompletionItemKind, type CompletionItem, type TextEdit } from "vscode-languageserver"
-import type { DeclarationFile, Expression, Program, Statement } from "luau-parser"
-import { luauRequires, requireArgumentFor } from "@tilua/luau-interop"
+import type { Expression, Program, Statement } from "luau-parser"
+import { luauRequires, requireArgumentFor, robloxMetadata } from "@tilua/luau-interop"
 import { pathKey, pathOfUri, type Analyzer } from "../analysis.js"
 import { projectFiles } from "../features/autoImport.js"
 import { isLuauName } from "./references.js"
@@ -52,7 +52,7 @@ function nameOfModule(path: string): string {
 /** Roblox's services, where the definitions list them. */
 export function serviceItems({ program, project }: LuauDocument, taken: ReadonlySet<string>): CompletionItem[] {
     if (!project.checker.globalType("game")) return []
-    return project.definitions.flatMap(servicesOf).filter(name => !taken.has(name) && project.checker.namedType(name)).map(name => {
+    return project.definitions.flatMap(d => robloxMetadata(d).services).filter(name => !taken.has(name) && project.checker.namedType(name)).map(name => {
         const line = `local ${name} = game:GetService("${name}")`
         return {
             label: name,
@@ -63,25 +63,6 @@ export function serviceItems({ program, project }: LuauDocument, taken: Readonly
             additionalTextEdits: [lineAtTop(program, line, isService)],
         }
     })
-}
-
-const services = new WeakMap<DeclarationFile, readonly string[]>()
-
-/** From the `--#METADATA#{ ... }` that Roblox's definitions start with. */
-function servicesOf(file: DeclarationFile): readonly string[] {
-    let found = services.get(file)
-    if (!found) {
-        found = []
-        const metadata = file.comments?.find(c => c.value.startsWith("#METADATA#"))
-        try {
-            const { SERVICES } = JSON.parse(metadata?.value.slice("#METADATA#".length) ?? "{}") as { SERVICES?: unknown }
-            if (Array.isArray(SERVICES)) found = SERVICES.filter((name): name is string => typeof name === "string")
-        } catch {
-            // Without services, then.
-        }
-        services.set(file, found)
-    }
-    return found
 }
 
 // ------------------------------------------------------------

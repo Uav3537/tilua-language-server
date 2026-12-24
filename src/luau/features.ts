@@ -1,6 +1,6 @@
 /**
- * What the editor asks about a Luau file: hover, definitions, references,
- * rename, signature help, the outline and errors. Completion is next door. The
+ * What the editor asks about a Luau file: definitions, references, rename,
+ * signature help, the outline and errors. Hover and completion are next door. The
  * types, and what is wrong with them, are `luau-parser`'s.
  */
 import {
@@ -10,19 +10,23 @@ import {
 } from "vscode-languageserver"
 import {
     nodesAt, packToString, typeToString,
-    type BaseNode, type CallExpression, type Docs, type ExternalDeclaration, type FunctionType, type Location as LuauLocation,
+    type BaseNode, type CallExpression, type DeclarationFile, type Docs, type ExternalDeclaration, type FunctionType, type Location as LuauLocation,
     type MethodCallExpression, type Node, type Position as LuauPosition, type Program, type Statement, type Type,
 } from "luau-parser"
-import { definitionPathOf, isLuauFile, type TiluaDeclaration } from "@tilua/luau-interop"
+import { definitionPathOf, InstanceDeclaration, isLuauFile, type TiluaDeclaration } from "@tilua/luau-interop"
 import { isIdentifier } from "@tilua/parser"
 import { relative, sep } from "node:path"
 import { pathKey, pathOfUri, uriOfPath, type Analyzer } from "../analysis.js"
 import { toRange } from "../ast-utils.js"
 import { exportDeclaration } from "../features/imports.js"
-import type { DetailedHover } from "../features/hover.js"
 import { editsOf, refusal, resolveExport, samePlace, sitesOfExport, type Export } from "../features/rename.js"
 import { isLuauName } from "./references.js"
+import { declarationOf } from "./hover.js"
+import { deprecatedUses } from "./deprecated.js"
 import { luauFilesOf, tiluaFilesOf } from "./files.js"
+import { unreachableCode } from "./unreachable.js"
+import { missingModules } from "./missing.js"
+import { spellingFix, unknownGlobals, unusedNames } from "./names.js"
 import { uriOfModule, type LuauDocument } from "./workspace.js"
 
 export const toLuauPosition = ({ line, character }: Position): LuauPosition => ({ line: line + 1, column: character + 1 })
@@ -33,54 +37,12 @@ const FILE_START: Range = { start: { line: 0, character: 0 }, end: { line: 0, ch
 // Text
 // ------------------------------------------------------------
 
-/** Longer types than this are written on several lines. */
-const MAX_LINE = 80
-
-/** The type with what its alias stands for in place of the alias's name. */
-const opened = (type: Type): Type => "alias" in type && type.alias ? Object.create(type, { alias: { value: undefined } }) as Type : type
-
-/** A type, with aliases opened `depth` levels. */
-function typeText(type: Type, depth: number): string {
-    if (depth === 0) return typeToString(type)
-    return depth === 1 ? typeToString(opened(type)) : typeToString(type, { expandAliases: true, maxDepth: depth })
-}
-
-/** Puts each field of a long table on its own line. */
-function wrapped(text: string): string {
-    const at = text.indexOf("{ ")
-    if (text.length <= MAX_LINE || at < 0 || !text.endsWith(" }")) return text
-    const fields: string[] = []
-    let depth = 0
-    let start = at + 2
-    for (let i = start; i < text.length - 2; i++) {
-        const c = text[i]
-        if (c === '"') { while (text[++i] !== '"' && i < text.length) if (text[i] === "\\") i++ }
-        else if ("({[<".includes(c)) depth++
-        else if (")}]".includes(c) || c === ">" && text[i - 1] !== "-") depth--
-        else if (c === "," && depth === 0) { fields.push(text.slice(start, i)); start = i + 2 }
-        // Two tables beside each other: not one that can be split.
-        if (depth < 0) return text
-    }
-    fields.push(text.slice(start, -2))
-    return `${text.slice(0, at)}{\n${fields.map(f => `    ${f},\n`).join("")}}`
-}
-
 export const isFunctionType = (type: Type): boolean => functionsOf(type).length > 0
 
 /** The overloads of what can be called. */
 export function functionsOf(type: Type | undefined): FunctionType[] {
     if (type?.kind === "function") return [type]
     return type?.kind === "intersection" ? type.types.flatMap(functionsOf) : []
-}
-
-/** `function name(a: number): string` */
-function functionText(name: string, type: FunctionType): string {
-    const parameters = typeToString({
-        kind: "function", generics: type.generics, parameters: type.parameters, variadic: type.variadic, returns: { types: [] },
-    }).replace(/ -> \(\)$/, "")
-    const { types, tail } = type.returns
-    const returns = types.length === 1 && !tail ? typeToString(types[0]) : packToString(type.returns)
-    return `function ${name}${parameters}: ${returns}`
 }
 
 export function docsMarkdown(docs: Docs | undefined): string | undefined {
@@ -103,7 +65,7 @@ export function docsMarkdown(docs: Docs | undefined): string | undefined {
 const markdown = (value: string | undefined): MarkupContent | undefined => value ? { kind: "markdown", value } : undefined
 
 // ------------------------------------------------------------
-// Hover
+// Names
 // ------------------------------------------------------------
 
 /** Nodes that are a name: what there is something to say about. */
@@ -112,7 +74,7 @@ const NAMES = new Set([
     "ExternTypeProperty", "ExternTypeMethod",
 ])
 
-function nameOf(node: Node): string | undefined {
+export function nameOf(node: Node): string | undefined {
     if (node.type === "TypeReference") return node.namespace ? `${node.namespace}.${node.base}` : node.base
     return "name" in node && typeof node.name === "string" ? node.name : undefined
 }
@@ -120,7 +82,7 @@ function nameOf(node: Node): string | undefined {
 const simpleNameOf = (node: Node): string | undefined => node.type === "TypeReference" ? node.base : nameOf(node)
 
 /** Where the name of a node is, without its annotation or its arguments. */
-function nameRange(node: Node): Range {
+export function nameRange(node: Node): Range {
     if ("nameSpan" in node && node.nameSpan) return toRange(node.nameSpan)
     const { start } = toRange(node as BaseNode)
     const name = nameOf(node)
@@ -128,7 +90,7 @@ function nameRange(node: Node): Range {
 }
 
 /** The name at a position, and what it is part of. */
-function nameAt(document: LuauDocument, position: Position): { node: Node; parent: Node | undefined } | undefined {
+export function nameAt(document: { readonly program: Program | DeclarationFile }, position: Position): { node: Node; parent: Node | undefined } | undefined {
     const path = nodesAt(document.program, toLuauPosition(position))
     const node = path[path.length - 1]
     if (!NAMES.has(node.type) || !nameOf(node)) return undefined
@@ -138,39 +100,6 @@ function nameAt(document: LuauDocument, position: Position): { node: Node; paren
     return { node, parent: path[path.length - 2] }
 }
 
-export function hover(document: LuauDocument, position: Position, depth = 0): DetailedHover | null {
-    const at = nameAt(document, position)
-    if (!at) return null
-    const text = (level: number): string => wrapped(hoverText(document, at.node, at.parent, level))
-    const code = text(depth)
-    const docs = docsMarkdown(document.analysis.docsOf(at.node))
-    return {
-        contents: { kind: "markdown", value: `\`\`\`luau\n${code}\n\`\`\`${docs ? `\n\n${docs}` : ""}` },
-        range: nameRange(at.node),
-        depth,
-        canExpand: text(depth + 1) !== code,
-    }
-}
-
-function hoverText({ analysis }: LuauDocument, node: Node, parent: Node | undefined, depth: number): string {
-    const name = nameOf(node)!
-    const type = analysis.typeOf(node)
-    if (node.type === "GenericTypeParameter") return `type ${name}${node.isPack ? "..." : ""}`
-    if (node.type === "TypeReference" || parent?.type === "TypeAliasStatement") {
-        if (type.kind === "extern") return `class ${name}${type.parent ? ` extends ${type.parent.name}` : ""}`
-        const generics = parent?.type === "TypeAliasStatement" ? parent.generics.map(g => g.name + (g.isPack ? "..." : ""))
-            : node.type === "TypeReference" && "alias" in type && type.alias
-                ? type.alias.arguments.map(a => "kind" in a ? typeToString(a) : packToString(a)) : []
-        return `type ${name}${generics.length > 0 ? `<${generics.join(", ")}>` : ""} = ${typeText(type, depth + 1)}`
-    }
-    const functions = functionsOf(type)
-    const isAlias = "alias" in type && type.alias && depth === 0
-    if (functions.length > 0 && !isAlias) return functions.map(f => functionText(name, f)).join("\n")
-    const isConst = parent?.type === "LocalStatement" && parent.isConst
-    const isDeclared = node.type === "TypedIdentifier"
-    return `${isDeclared ? isConst ? "const " : "local " : ""}${name}: ${typeText(type, depth)}`
-}
-
 // ------------------------------------------------------------
 // Definitions and references
 // ------------------------------------------------------------
@@ -178,6 +107,11 @@ function hoverText({ analysis }: LuauDocument, node: Node, parent: Node | undefi
 export function definition(analyzer: Analyzer, document: LuauDocument, position: Position): Location | null {
     const required = requiredAt(document, position)
     if (required) return { uri: uriOfPath(required), range: FILE_START }
+    if (document.declarations) {
+        const type = nameAt({ program: document.declarations }, position)?.node
+        const declared = type?.type === "TypeReference" ? declarationOf(document.declarations, type.base) : undefined
+        return declared ? { uri: document.uri, range: nameRange(declared) } : null
+    }
     const at = nameAt(document, position)
     const found = at && document.analysis.definitionOf(at.node)
     if (!found) return null
@@ -185,7 +119,7 @@ export function definition(analyzer: Analyzer, document: LuauDocument, position:
 }
 
 /** The module a `require` loads, where a position is on what names it. */
-function requiredAt(document: LuauDocument, position: Position): string | undefined {
+export function requiredAt(document: LuauDocument, position: Position): string | undefined {
     const path = nodesAt(document.program, toLuauPosition(position))
     const call = path.findLast((n): n is CallExpression => n.type === "CallExpression")
     const argument = call?.arguments[0]
@@ -194,7 +128,13 @@ function requiredAt(document: LuauDocument, position: Position): string | undefi
     return document.project.targetOf(document.analysis.id, call)
 }
 
+/** Where tilua declares it, or for an instance of the sourcemap, its script. */
 function tiluaLocation(analyzer: Analyzer, declaration: ExternalDeclaration): Location | null {
+    if (declaration.external instanceof InstanceDeclaration) {
+        const { file } = declaration.external
+        const path = file && [".tilua", ".luau", ".lua"].map(extension => file + extension).find(p => analyzer.readFile(p) !== undefined)
+        return path ? { uri: uriOfPath(path), range: FILE_START } : null
+    }
     const { path, name } = declaration.external as TiluaDeclaration
     const module = analyzer.moduleAt(path)
     const found = module && exportDeclaration(analyzer, module, name)
@@ -243,7 +183,7 @@ export function references(analyzer: Analyzer, document: LuauDocument, position:
     }
     const found = sitesOf(analyzer, document, at.node).filter(s => includeDeclaration || !target || "external" in target || s.node !== target.node)
         .flatMap(s => locationOf(document, s) ?? [])
-    const declared = includeDeclaration && target && "external" in target ? tiluaLocation(analyzer, target) : null
+    const declared = includeDeclaration && target && "external" in target && !(target.external instanceof InstanceDeclaration) ? tiluaLocation(analyzer, target) : null
     return declared ? [declared, ...found] : found
 }
 
@@ -251,6 +191,7 @@ export function references(analyzer: Analyzer, document: LuauDocument, position:
  *  imports the module that does. */
 function exportOf(analyzer: Analyzer, document: LuauDocument, target: LuauLocation | ExternalDeclaration, name: string | undefined): Export | undefined {
     if ("external" in target) {
+        if (target.external instanceof InstanceDeclaration) return undefined
         const { path, name: exported } = target.external as TiluaDeclaration
         const declaration = exported === "default" ? undefined : resolveExport(analyzer, path, exported)
         return declaration && { name: exported, declaration }
@@ -278,13 +219,14 @@ export function highlights(document: LuauDocument, position: Position): Document
 // Rename
 // ------------------------------------------------------------
 
-/** What can be renamed at a position. Not what a type library declares: the
- *  declaration would keep its name. */
+/** What can be renamed at a position. Not what a type library declares, or an
+ *  instance of the sourcemap: the declaration would keep its name. */
 function renamableAt(document: LuauDocument, position: Position) {
     const at = nameAt(document, position)
     const target = at && document.analysis.definitionOf(at.node)
     if (!at || !target) return undefined
     if ("external" in target) {
+        if (target.external instanceof InstanceDeclaration) return undefined
         const { path, name } = target.external as TiluaDeclaration
         if (name === "default") throw refusal("A default export has no name to change")
         if (/[\\/]node_modules[\\/]|\.d\.tilua$/i.test(path)) return undefined
@@ -398,19 +340,22 @@ export function signatureHelp(document: LuauDocument, position: Position): Signa
 // Outline and errors
 // ------------------------------------------------------------
 
-export function documentSymbols({ program, analysis }: LuauDocument): DocumentSymbol[] {
-    const symbol = (name: string, kind: SymbolKind, node: BaseNode, at: BaseNode, children?: DocumentSymbol[]): DocumentSymbol =>
-        ({ name: name || "?", kind, range: toRange(node), selectionRange: toRange(at), ...children?.length && { children } })
+export function documentSymbols({ program, analysis, declarations }: LuauDocument): DocumentSymbol[] {
+    const symbol = (name: string, kind: SymbolKind, node: BaseNode, at: BaseNode, children?: DocumentSymbol[], detail?: string): DocumentSymbol =>
+        ({ name: name || "?", ...detail && { detail }, kind, range: toRange(node), selectionRange: toRange(at), ...children?.length && { children } })
+    /** The type of a function, or what an alias stands for. */
+    const typeOf = (node: Node): string => typeToString(analysis.typeOf(node))
+    if (declarations) return declaredSymbols(declarations, symbol)
     const inside = (statements: readonly Statement[], isTop: boolean): DocumentSymbol[] => statements.flatMap(s => {
         switch (s.type) {
-            case "LocalFunctionStatement": return symbol(s.name.name, SymbolKind.Function, s, s.name, inside(s.func.body.statements, false))
+            case "LocalFunctionStatement": return symbol(s.name.name, SymbolKind.Function, s, s.name, inside(s.func.body.statements, false), typeOf(s.name))
             case "FunctionDeclarationStatement": {
                 const { base, path, method } = s.target
                 const name = [base, ...path].map(p => p.name).join(".") + (method ? `:${method.name}` : "")
-                return symbol(name, s.isMethod ? SymbolKind.Method : SymbolKind.Function, s, s.target, inside(s.func.body.statements, false))
+                return symbol(name, s.isMethod ? SymbolKind.Method : SymbolKind.Function, s, s.target, inside(s.func.body.statements, false), typeOf(method ?? path.at(-1) ?? base))
             }
-            case "ExportTypeAliasStatement": return symbol(s.alias.name.name, SymbolKind.Interface, s, s.alias.name)
-            case "TypeAliasStatement":
+            case "ExportTypeAliasStatement": return symbol(s.alias.name.name, SymbolKind.Interface, s, s.alias.name, undefined, typeOf(s.alias.definition))
+            case "TypeAliasStatement": return symbol(s.name.name, SymbolKind.Interface, s, s.name, undefined, typeOf(s.definition))
             case "TypeFunctionStatement": return symbol(s.name.name, SymbolKind.Interface, s, s.name)
             case "LocalStatement":
                 return isTop ? s.names.map(n => symbol(n.name, isFunctionType(analysis.typeOf(n)) ? SymbolKind.Function : SymbolKind.Variable, n, n)) : []
@@ -418,6 +363,25 @@ export function documentSymbols({ program, analysis }: LuauDocument): DocumentSy
         }
     })
     return inside(program.body.statements, true)
+}
+
+function declaredSymbols(
+    file: DeclarationFile, symbol: (name: string, kind: SymbolKind, node: BaseNode, at: BaseNode, children?: DocumentSymbol[], detail?: string) => DocumentSymbol,
+): DocumentSymbol[] {
+    return file.statements.flatMap(s => {
+        switch (s.type) {
+            case "DeclareFunctionStatement": return symbol(s.name.name, SymbolKind.Function, s, s.name)
+            case "DeclareGlobalStatement": return symbol(s.name.name, SymbolKind.Variable, s, s.name)
+            case "TypeAliasStatement": return symbol(s.name.name, SymbolKind.Interface, s, s.name)
+            case "ExportTypeAliasStatement": return symbol(s.alias.name.name, SymbolKind.Interface, s, s.alias.name)
+            case "DeclareExternTypeStatement": {
+                const members = s.members.flatMap(m => m.type === "ExternTypeIndexer" ? []
+                    : symbol(m.name, m.type === "ExternTypeMethod" ? SymbolKind.Method : SymbolKind.Property, m, m.nameSpan ?? m))
+                return symbol(s.name.name, SymbolKind.Class, s, s.name, members, s.superType && `extends ${s.superType.name}`)
+            }
+            default: return []
+        }
+    })
 }
 
 /** Whether the file starts with `--!strict` or the like. */
@@ -433,7 +397,7 @@ function isOutput({ uri, project: { config } }: LuauDocument): boolean {
     return pathKey(path).startsWith(pathKey(config.outDir) + sep)
 }
 
-export function diagnostics(document: LuauDocument): Diagnostic[] {
+export function diagnostics(analyzer: Analyzer, document: LuauDocument): Diagnostic[] {
     const { program, errors, analysis, project, declarations } = document
     const syntax = errors.map(({ text, line, column, end }) => {
         const range = toRange({ line: { start: line, end: end.line }, column: { start: column, end: end.column } })
@@ -443,9 +407,14 @@ export function diagnostics(document: LuauDocument): Diagnostic[] {
     if (declarations || hasMode(program, "nocheck") || isOutput(document)) return syntax
     // Luau itself asks for less in a file that does not say `--!strict`.
     const severity = hasMode(program, "strict") ? DiagnosticSeverity.Error : DiagnosticSeverity.Warning
-    const types = analysis.errors.flatMap(({ code, message, node }) =>
+    const types = analysis.errors.flatMap((problem): Diagnostic[] => {
+        const { code, message, node } = problem
         // Without the definitions of a host, any type can be one of its.
-        !node.line || code === "unknown-type" && project.definitions.length === 0 ? []
-            : [{ range: toRange(node as BaseNode), severity, source: "luau", code, message }])
-    return [...syntax, ...types]
+        if (!node.line || code === "unknown-type" && project.definitions.length === 0) return []
+        const data = spellingFix(document, problem)
+        return [{ range: toRange(node as BaseNode), severity, source: "luau", code, message, ...data && { data } }]
+    })
+    // What uses a name, or declares it, may be in what could not be read.
+    const names = errors.length > 0 ? [] : [...unknownGlobals(analyzer, document), ...unusedNames(program)]
+    return [...syntax, ...types, ...missingModules(document, severity), ...deprecatedUses(document), ...unreachableCode(document), ...names]
 }

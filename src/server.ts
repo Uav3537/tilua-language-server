@@ -26,6 +26,8 @@ import { semanticTokens, semanticTokensLegend } from "./features/semanticTokens.
 import { quickFixes } from "./features/quickFixes.js"
 import { inlayHints } from "./features/inlayHints.js"
 import * as luau from "./luau/features.js"
+import { spaceAsksForLuauParam } from "./luau/comments.js"
+import { hover as luauHover } from "./luau/hover.js"
 import { completion as luauCompletion } from "./luau/completion.js"
 import { semanticTokens as luauSemanticTokens } from "./luau/semanticTokens.js"
 import { inlayHints as luauInlayHints } from "./luau/inlayHints.js"
@@ -78,8 +80,9 @@ export function createServer(connection: Connection, options: ServerOptions = {}
                 // completion is asked for as you type a word.
                 // plus the characters that start or extend an import path,
                 // the `@` of a `--@tilua-...` directive, and the space of
-                // `@param |` (answered nowhere else).
-                triggerCharacters: [".", ":", "\"", "'", "/", "@", " "],
+                // `@param |` and the `!` of Luau's `--!strict` (answered
+                // nowhere else).
+                triggerCharacters: [".", ":", "\"", "'", "/", "@", "!", " "],
                 resolveProvider: false,
             },
             signatureHelpProvider: { triggerCharacters: ["(", ","], retriggerCharacters: [","] },
@@ -105,7 +108,7 @@ export function createServer(connection: Connection, options: ServerOptions = {}
         for (const document of documents.all()) {
             if (isLuauDocument(document)) {
                 void connection.sendDiagnostics({
-                    uri: document.uri, version: document.version, diagnostics: luau.diagnostics(analyzer.getLuau(document)),
+                    uri: document.uri, version: document.version, diagnostics: luau.diagnostics(analyzer, analyzer.getLuau(document)),
                 })
             } else {
                 const analysis = analyzer.get(document)
@@ -209,7 +212,7 @@ export function createServer(connection: Connection, options: ServerOptions = {}
     }
 
     const hoverAt = (d: TextDocument, position: Position, depth: number) =>
-        isLuauDocument(d) ? luau.hover(analyzer.getLuau(d), position, depth) : hover(analyzer.get(d), position, depth)
+        isLuauDocument(d) ? luauHover(analyzer.getLuau(d), position, depth) : hover(analyzer.get(d), position, depth)
 
     connection.onHover(p => withDocument(
         p.textDocument.uri, d => hoverAt(d, p.position, 0), null,
@@ -282,10 +285,12 @@ export function createServer(connection: Connection, options: ServerOptions = {}
     }
 
     connection.onCompletion(p => {
-        if (p.context?.triggerCharacter === " "
-            && !withDocument(p.textDocument.uri, d => !isLuauDocument(d) && spaceAsksForParam(d, p.position), false)) return []
+        const trigger = p.context?.triggerCharacter
+        if (trigger === " " && !withDocument(p.textDocument.uri,
+            d => isLuauDocument(d) ? spaceAsksForLuauParam(d.getText(), p.position) : spaceAsksForParam(d, p.position), false)) return []
+        if (trigger === "!" && !withDocument(p.textDocument.uri, isLuauDocument, false)) return []
         const items = withDocument(p.textDocument.uri, d => isLuauDocument(d)
-            ? luauCompletion(analyzer, analyzer.getLuau(d), p.position, p.context?.triggerCharacter)
+            ? luauCompletion(analyzer, analyzer.getLuau(d), p.position, trigger)
             : completion(analyzer, d, p.position), [])
         const incomplete = analyzer.warmPending
         warmSoon()
@@ -305,7 +310,7 @@ export function createServer(connection: Connection, options: ServerOptions = {}
     // The fixes ride on the diagnostics the editor hands back. Only one that
     // can be made all over the file asks for the rest of them.
     connection.onCodeAction(p => quickFixes(p.textDocument.uri, p.context.diagnostics, () => withDocument(
-        p.textDocument.uri, d => isLuauDocument(d) ? [] : diagnostics(analyzer.get(d)), [],
+        p.textDocument.uri, d => isLuauDocument(d) ? luau.diagnostics(analyzer, analyzer.getLuau(d)) : diagnostics(analyzer.get(d)), [],
     )))
 
     documents.listen(connection)

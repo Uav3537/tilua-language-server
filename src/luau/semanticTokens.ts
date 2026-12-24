@@ -2,13 +2,13 @@
  *  As with tilua's, the grammar colours what the characters alone decide. */
 import type { SemanticTokens } from "vscode-languageserver"
 import {
-    analyzeScopes, getBinding, tokenize,
+    getBinding, tokenize,
     type BaseNode, type FunctionBody, type Identifier, type LexError, type Node, type Type, type VariableNode,
 } from "luau-parser"
 import { children, type Spanned } from "../ast-utils.js"
 import { tokenCollector, type TokenModifier, type TokenType } from "../features/semanticTokens.js"
 import { functionsOf } from "./features.js"
-import type { LuauDocument } from "./workspace.js"
+import { scopesOf, type LuauDocument } from "./workspace.js"
 
 /** Words that are names to the lexer. One that the tree has no name for is a
  *  keyword where it stands. */
@@ -29,7 +29,7 @@ function isCallable(type: Type): boolean {
 
 export function semanticTokens({ source, program, analysis, project, declarations }: LuauDocument): SemanticTokens {
     const { add, result } = tokenCollector()
-    const scopes = analyzeScopes(program)
+    const scopes = scopesOf(program)
     const errors: LexError[] = []
     const tokens = tokenize(source, { errors, singleLineInterpolation: true })
     const tokenAt = new Map(tokens.map((t, i) => [`${t.line.start}:${t.column.start}`, i]))
