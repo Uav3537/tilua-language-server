@@ -15,10 +15,12 @@ import {
 import type { TextDocument } from "vscode-languageserver-textdocument"
 import {
     formatType,
-    type BindingTarget, type ExportAllStatement, type ExportNamedStatement, type Identifier, type ImportExpression, type ImportStatement,
+    type BindingTarget, type CallExpression, type Expression, type ObjectPatternProperty, type VariableDeclaration, type ExportAllStatement, type ExportNamedStatement, type Identifier, type ImportExpression, type ImportStatement,
 } from "@tilua/parser"
+import { isInit, isLuauFile, walk } from "@tilua/luau-interop"
 import { bindingOfNode, pathOfUri, samePath, uriOfPath, type Analysis, type Analyzer } from "../analysis.js"
 import { pathAt, toRange, type Spanned } from "../ast-utils.js"
+import { luauExportLocation } from "../luau/features.js"
 import { docItem } from "./docs.js"
 import { signaturesOf } from "./members.js"
 
@@ -43,6 +45,9 @@ export function importCompletion(
     // `const shop = import("./sha|")`.
     const dynamic = /\bimport\s*\(\s*(["'])([^"']*)$/.exec(before)
     if (dynamic) return pathItems(analyzer, document.uri, position, dynamic[2])
+
+    const required = /\brequire\s*\(\s*(["'])([^"']*)$/.exec(before)
+    if (required) return requirePathItems(document.uri, position, required[2])
 
     if (!/^\s*(?:import|export)\b/.test(before)) return undefined
 
@@ -113,8 +118,24 @@ function pathItems(analyzer: Analyzer, fromUri: string, position: Position, type
     return [...items.values()]
 }
 
-/** The tilua files and folders in `directory`, as import path completions. */
-function entryItems(directory: string, range: Range, from: string): CompletionItem[] {
+/** What the path of a `require` can go on with, in either language. */
+export function requirePathItems(fromUri: string, position: Position, typed: string): CompletionItem[] {
+    const file = pathOfUri(fromUri)
+    if (!file) return []
+    const slash = typed.lastIndexOf("/")
+    const range = rangeBack(position, typed.length - slash - 1)
+    const folder = dirname(file)
+    const written = typed.slice(0, slash + 1)
+    if (written.startsWith("@self/")) return entryItems(resolve(folder, written.slice("@self/".length)), range, file)
+    // An `init` is its folder, so what is beside it is beside the folder.
+    if (/^\.\.?\//.test(written)) return entryItems(resolve(isInit(file) ? dirname(folder) : folder, written), range, file)
+    return written ? [] : ["./", "../", "@self/"].map(label => ({
+        label, kind: CompletionItemKind.Folder, textEdit: { range, newText: label }, command: SUGGEST_AGAIN,
+    }))
+}
+
+/** The modules and folders in `directory`, as import path completions. */
+export function entryItems(directory: string, range: Range, from: string): CompletionItem[] {
     let entries
     try {
         entries = readdirSync(directory, { withFileTypes: true })
@@ -123,6 +144,7 @@ function entryItems(directory: string, range: Range, from: string): CompletionIt
     }
 
     const items: CompletionItem[] = []
+    const names = new Set(entries.map(entry => entry.name))
     for (const entry of entries) {
         if (entry.name.startsWith(".") || entry.name === "node_modules") continue
         if (entry.isDirectory()) {
@@ -142,6 +164,12 @@ function entryItems(directory: string, range: Range, from: string): CompletionIt
                 detail: entry.name,
                 textEdit: { range, newText: name },
             })
+        } else if (isLuauFile(entry.name)) {
+            const name = entry.name.replace(/\.luau?$/i, "")
+            // One beside a `.tilua` is what it was compiled to, and an `init`
+            // is imported as its folder.
+            if (name === "init" || name.endsWith(".d") || names.has(`${name}.tilua`) || samePath(resolve(directory, entry.name), from)) continue
+            items.push({ label: name, kind: CompletionItemKind.File, detail: entry.name, textEdit: { range, newText: name } })
         }
     }
     return items
@@ -178,7 +206,7 @@ function nameItems(analyzer: Analyzer, fromUri: string, specifier: string, befor
     return items
 }
 
-function rangeBack(position: Position, length: number): Range {
+export function rangeBack(position: Position, length: number): Range {
     return { start: { line: position.line, character: position.character - length }, end: position }
 }
 
@@ -200,6 +228,8 @@ export function importDefinition(
     position: Position,
 ): Location | null | undefined {
     const path = pathAt(analysis.program, position, true)
+    const member = moduleMemberDefinition(analyzer, analysis, path)
+    if (member) return member
     // The innermost one: an `import()` is written inside a statement.
     const statement = [...path].reverse().find(isModuleReference) as unknown as ModuleReference | undefined
     if (!statement?.source) return undefined
@@ -210,16 +240,78 @@ export function importDefinition(
 
     const target = analyzer.resolveModulePath(analysis.uri, statement.source.value)
     if (!target) return null
+    return locationIn(analyzer, target, referencedName(statement, path[path.length - 1] as unknown))
+}
+
+/** Where the module at `target` declares `name`, or else its start. */
+function locationIn(analyzer: Analyzer, target: string, name?: string): Location {
     const fileStart: Location = {
         uri: uriOfPath(target),
         range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } },
     }
-
-    const name = referencedName(statement, path[path.length - 1] as unknown)
     if (!name) return fileStart
+    if (isLuauFile(target)) return luauExportLocation(analyzer, target, name) ?? fileStart
     const module = analyzer.moduleAt(target)
     const found = module && exportDeclaration(analyzer, module, name)
     return found ? { uri: found.uri, range: toRange(found.node) } : fileStart
+}
+
+type Node = Expression | ObjectPatternProperty
+
+/** The module that a `require` names, and a name read from a module that is a
+ *  value: `lib.twice` and `const { twice } = lib`, where `lib` is what a
+ *  `require`, an `import()` or an `import * as` gave. */
+function moduleMemberDefinition(analyzer: Analyzer, analysis: Analysis, path: readonly Spanned[]): Location | undefined {
+    const at = path.length - 1
+    const node = path[at] as unknown as Node
+    const parent = path[at - 1] as unknown as Node | undefined
+
+    const call = path.findLast(n => n.type === "CallExpression") as unknown as CallExpression | undefined
+    let argument = call?.arguments[0]
+    while (argument && (argument.type === "ParenthesizedExpression" || argument.type === "TypeAssertionExpression")) argument = argument.expression
+    const names = argument && [argument, argument.type === "MemberExpression" ? argument.property
+        : argument.type === "MethodCallExpression" ? argument.arguments[0] : undefined]
+    if (names?.includes(node as Expression)) {
+        const target = analyzer.requiredBy(analysis, call!)
+        if (target) return locationIn(analyzer, target)
+    }
+
+    let from: Expression | undefined
+    let name: string | undefined
+    if (parent?.type === "MemberExpression" && parent.property === node) [from, name] = [parent.object, parent.property.name]
+    else if (parent?.type === "MethodCallExpression" && parent.method === node) [from, name] = [parent.object, parent.method.name]
+    else if (parent?.type === "ObjectPatternProperty" && !parent.computed && (node === parent.key || parent.shorthand)) {
+        const pattern = path[at - 2]
+        name = parent.key.type === "Identifier" ? parent.key.name : parent.key.type === "StringLiteral" ? parent.key.value : undefined
+        walk(analysis.program.body, n => {
+            if (n.type === "VariableDeclaration" && (n as VariableDeclaration).name === (pattern as unknown)) from = (n as VariableDeclaration).init
+        })
+    }
+    const target = from && name && moduleOfValue(analyzer, analysis, from)
+    return target ? locationIn(analyzer, target, name) : undefined
+}
+
+/** The module whose exports a value is. */
+function moduleOfValue(analyzer: Analyzer, analysis: Analysis, value: Expression, depth = 0): string | undefined {
+    if (depth > 8) return undefined
+    switch (value.type) {
+        case "ParenthesizedExpression": return moduleOfValue(analyzer, analysis, value.expression, depth + 1)
+        case "CallExpression": return analyzer.requiredBy(analysis, value)
+        case "ImportExpression":
+            return value.source.type === "StringLiteral" ? analyzer.resolveModulePath(analysis.uri, value.source.value) : undefined
+        case "Identifier": {
+            const declared: unknown = bindingOfNode(analysis, value)?.declarationNode
+            if (!declared) return undefined
+            const statement = analysis.program.body.statements.find((s): s is ImportStatement => s.type === "ImportStatement" && s.namespaceImport === declared)
+            if (statement) return analyzer.resolveModulePath(analysis.uri, statement.source.value)
+            let init: Expression | undefined
+            walk(analysis.program.body, n => {
+                if (n.type === "VariableDeclaration" && (n as VariableDeclaration).name === declared) init = (n as VariableDeclaration).init
+            })
+            return init && moduleOfValue(analyzer, analysis, init, depth + 1)
+        }
+        default: return undefined
+    }
 }
 
 function isModuleReference(node: Spanned): boolean {

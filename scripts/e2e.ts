@@ -154,6 +154,35 @@ check("the type error is among them",
     published.at(-1)?.params.diagnostics.some((d: { message: string }) => /number/.test(d.message)),
     true)
 
+// Luau files, which the same requests are about.
+{
+    const luau = pathToFileURL(join(root, "lib.luau")).href
+    const text = "local lib = {}\nfunction lib.twice(n: number): number return n * 2 end\nlib.twice(1)\nlocal bad = = 1\nreturn lib\n"
+    notify("textDocument/didOpen", { textDocument: { uri: luau, languageId: "luau", version: 1, text } })
+    const at = (line: number, character: number) => ({ textDocument: { uri: luau }, position: { line, character } })
+    const wrote = await request("tilua/hover", { ...at(2, 6), depth: 0 })
+    check("luau: hover", wrote.result?.contents?.value, "```luau\nfunction twice(n: number): number\n```")
+    const declared = await request("textDocument/definition", at(2, 6))
+    check("luau: definition", declared.result?.range?.start, { line: 1, character: 13 })
+    const offered = await request("textDocument/completion", { ...at(2, 4), context: { triggerKind: 2, triggerCharacter: "." } })
+    check("luau: completion", (offered.result as { label: string }[]).map(i => i.label), ["twice"])
+    const refused = await request("textDocument/rename", { ...at(2, 6), newName: "end" })
+    check("luau: a rename that is refused says why", refused.error?.message, "'end' is not a name in Luau")
+    for (const method of ["references", "documentHighlight", "documentSymbol", "semanticTokens/full", "inlayHint", "signatureHelp", "prepareRename"]) {
+        const answered = await request(`textDocument/${method}`, {
+            ...at(2, 6), context: { includeDeclaration: true }, range: { start: { line: 0, character: 0 }, end: { line: 2, character: 0 } },
+        })
+        check(`luau: ${method}`, answered.error, undefined)
+    }
+    // tilua sees what is open in the editor, and not saved.
+    const main = `${uri}`.replace("e2e.tilua", "main.tilua")
+    notify("textDocument/didOpen", { textDocument: { uri: main, languageId: "tilua", version: 1, text: 'import { twice } from "./lib"\nconst n: string = twice(1)\nprint(n)\n' } })
+    await new Promise(r => setTimeout(r, 500))
+    const problems = (of: string): string[] => notifications.filter(n => n.method === "textDocument/publishDiagnostics" && n.params.uri === of)
+        .at(-1)?.params.diagnostics.map((d: { source: string; message: string }) => d.source)
+    check("luau: a syntax error, and a type error in the tilua file that imports it", [problems(luau), problems(main)], [["luau"], ["tilua"]])
+}
+
 await request("shutdown", null)
 notify("exit", null)
 rmSync(root, { recursive: true, force: true })

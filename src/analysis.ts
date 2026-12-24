@@ -23,12 +23,14 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 import {
     parse, parseWithRecovery, analyzeScopes, analyzeTypes, analyzeModule as analyzeModuleTypes, getBinding, classesOf, exportsFingerprint,
     findConfig, resolveTypeLibraries, moduleCandidates, importExpressions, libraryDeclarations, type TypedModule,
-    isModuleLibrary, libraryModuleIndex, libraryImportHints,
+    isModuleLibrary, moduleValue, libraryModuleIndex, libraryImportHints,
     type Program, type ScopeAnalysis, type TypeAnalysis, type ParseError, type ModuleExports,
-    type Binding, type Docs, type Identifier, type Type, type TiluaConfig, type ConfigProblem, type ProjectHost,
+    type Binding, type CallExpression, type Docs, type Identifier, type Type, type TiluaConfig, type ConfigProblem, type ProjectHost,
     type LibraryDeclarations, type Directives,
 } from "@tilua/parser"
 import type { TextDocument } from "vscode-languageserver-textdocument"
+import { isLuauFile, LuauWorkspace, pathKey, tiluaRequires, type TiluaRequires } from "@tilua/luau-interop"
+import { openLuau, uriOfModule, type LuauDocument } from "./luau/workspace.js"
 
 export interface Analysis {
     readonly uri: string
@@ -72,6 +74,8 @@ export interface Project {
     /** Each value a module library exports, with the name to import it
      *  from: `z` → `"zod"`. */
     readonly libraryExports?: ReadonlyMap<string, string>
+    /** The definitions file of each type library, in the order they load. */
+    readonly libraryFiles?: readonly string[]
 }
 
 export interface AnalyzerOptions {
@@ -153,7 +157,6 @@ function declarationIndex(analysis: Analysis): Map<object, Binding> {
 // `fileURLToPath` and `resolve` together were a third of a keystroke's time.
 // The answers never change, so each string is converted once.
 const pathsOfUris = new Map<string, string | undefined>()
-const pathKeys = new Map<string, string>()
 
 /** A file URI's path, or `undefined` for anything that is not a file. */
 export function pathOfUri(uri: string): string | undefined {
@@ -180,16 +183,7 @@ export function samePath(a: string, b: string): boolean {
     return pathKey(a) === pathKey(b)
 }
 
-/** A path in the one spelling two names of the same file share. */
-export function pathKey(path: string): string {
-    let key = pathKeys.get(path)
-    if (key === undefined) {
-        const normalized = resolve(path)
-        key = process.platform === "win32" ? normalized.toLowerCase() : normalized
-        pathKeys.set(path, key)
-    }
-    return key
-}
+export { pathKey }
 
 /** One request's checks: the modules it checked, and the cycles it met. */
 interface Request {
@@ -261,6 +255,18 @@ export class Analyzer {
     private readonly libraries = new Map<string, { source: string; program?: Program; problem?: ConfigProblem }>()
     /** The request in progress, if any. */
     private request: Request | undefined
+    /** The project's Luau modules, which import tilua's and the other way. */
+    private readonly luau = new LuauWorkspace(((analyzer: Analyzer) => ({
+        readFile: path => analyzer.readFile(path),
+        contextOf: path => {
+            const { project, libs } = analyzer.contextFor(path)
+            return { config: project.config, libraryFiles: project.libraryFiles, libs, noLib: project.config?.noLib ?? false }
+        },
+        exportsAt: path => analyzer.exportsAt(path),
+        closureOf: path => analyzer.modules.get(pathKey(path))?.analysis.closure ?? new Map(),
+        linksOf: path => analyzer.linksOf(path),
+        get sweepKey() { return analyzer.stampsThisSweep },
+    }))(this))
 
     constructor(options: AnalyzerOptions = {}) {
         this.openDocument = options.openDocument
@@ -336,6 +342,22 @@ export class Analyzer {
         })
     }
 
+    /** Analyze a Luau document. What it answers with is good until the sweep
+     *  ends, so whoever asks has to be in one. */
+    getLuau(document: TextDocument): LuauDocument {
+        return this.sweep(() => openLuau(this.luau, document))
+    }
+
+    /** The analysis of the Luau module at `path`. */
+    luauModuleAt(path: string) {
+        return this.sweep(() => this.luau.projectOf(path).analysisAt(path))
+    }
+
+    /** Where the Luau module `id`, which the one at `path` reaches, is. */
+    luauUriOf(path: string, id: string): string | undefined {
+        return this.sweep(() => uriOfModule(this.luau.projectOf(path), id))
+    }
+
     forget(uri: string): void {
         this.cache.delete(uri)
     }
@@ -377,6 +399,12 @@ export class Analyzer {
      *  `deferListing` such a module is left for `warmNext` to do between
      *  requests, and `warmPending` says the list is missing some. */
     listedExportsAt(path: string): ModuleExports | undefined {
+        if (isLuauFile(path)) {
+            const { exports, isCurrent } = this.sweep(() => this.luau.listedExportsOf(path))
+            if (!isCurrent) this.warming.add(path)
+            if (isCurrent || exports || this.deferListing) return exports
+            return this.exportsAt(path)
+        }
         const cached = this.modules.get(pathKey(path))
         if (cached) return cached.exports
         if (this.deferListing) {
@@ -391,7 +419,7 @@ export class Analyzer {
         const [path] = this.warming
         if (path === undefined) return false
         this.warming.delete(path)
-        if (!this.modules.has(pathKey(path))) this.exportsAt(path)
+        if (isLuauFile(path) || !this.modules.has(pathKey(path))) this.exportsAt(path)
         return this.warming.size > 0
     }
 
@@ -494,7 +522,7 @@ export class Analyzer {
     }
 
     private candidatesFor(from: string, specifier: string): string[] {
-        return moduleCandidates(from, specifier, this.contextFor(from).project.config)
+        return moduleCandidates(from, specifier, this.contextFor(from).project.config, { luau: true })
     }
 
     // ---------------------------------------------------------------- projects
@@ -589,6 +617,7 @@ export class Analyzer {
                 config, fixed: false, problems,
                 libraryModules: libraryModuleIndex(libraries),
                 libraryExports: libraryImportHints(libraries, all),
+                libraryFiles: libraries.files,
             },
             libs: all, globals: globalsOf(all), libraryClasses: classesOf(all), declared, reads, listings,
         }
@@ -708,6 +737,10 @@ export class Analyzer {
      *  request is done (`settleCycles`). */
     private restOn(closure: Map<string, string | undefined>, target: string): void {
         closure.set(target, this.readFile(target))
+        if (isLuauFile(target)) {
+            for (const [file, text] of this.luau.closureOf(target)) closure.set(file, text)
+            return
+        }
         const key = pathKey(target)
         if (this.request?.building.has(key)) return
         const module = this.modules.get(key)
@@ -756,6 +789,52 @@ export class Analyzer {
         return { analysis: { ...last, uri, version: -1, source, program, parseErrors: errors, directives, scopes }, known, docs }
     }
 
+    /** The `require`s of each file, to find circles by. */
+    private readonly requires = new Map<string, { source: string; requires: TiluaRequires }>()
+
+    /** The files that the tilua module at `path` imports or requires. */
+    private linksOf(path: string): string[] {
+        const source = this.readFile(path)
+        if (source === undefined) return []
+        // Only read, not parsed: one too many makes a type `unknown` at worst.
+        const links = [...source.matchAll(/\b(?:from|import)\s*\(?\s*(["'])([^"'\n]+)\1/g)]
+            .flatMap(([, , specifier]) => this.importTarget(path, specifier).target ?? [])
+        if (!/\brequire\b/.test(source)) return links
+        const key = pathKey(path)
+        let known = this.requires.get(key)
+        if (known?.source !== source) {
+            const { program } = parseWithRecovery(source)
+            known = { source, requires: tiluaRequires(path, source, program, () => analyzeScopes(program)) }
+            this.requires.set(key, known)
+        }
+        for (const call of known.requires.calls) {
+            const { target } = this.requireTarget(known.requires, call, path)
+            if (target) links.push(target)
+        }
+        return links
+    }
+
+    /** The file a `require` in the file at `path` loads, if it was found, and
+     *  every other file that this was told from. */
+    private requireTarget(requires: TiluaRequires, call: CallExpression, path: string): { target?: string; read: Map<string, string | undefined> } {
+        const read = new Map<string, string | undefined>()
+        const { path: target } = requires.resolve(call, this.contextFor(path).project.config, file => {
+            const text = this.readFile(file)
+            read.set(file, text)
+            return text
+        })
+        if (target) read.delete(target)
+        return { target, read }
+    }
+
+    /** The file that the `require` `call` of an analyzed module loads. */
+    requiredBy(analysis: Analysis, call: CallExpression): string | undefined {
+        const path = pathOfUri(analysis.uri)
+        if (!path) return undefined
+        const requires = tiluaRequires(path, analysis.source, analysis.program, () => analysis.scopes)
+        return requires.calls.includes(call) ? this.sweep(() => this.requireTarget(requires, call, path).target) : undefined
+    }
+
     /** The file an import in the file at `path` names, if there is one —
      *  and, when there is not, every place it was looked for. */
     private importTarget(path: string, specifier: string): { target?: string; candidates: string[] } {
@@ -787,6 +866,7 @@ export class Analyzer {
 
             const { program, errors, directives } = parseWithRecovery(source)
             const scopes = analyzeScopes(program, { builtinGlobals: [...globals], reportUndeclared, noLib, libraryExports })
+            const requires = tiluaRequires(path, source, program, () => scopes)
             const dependencies = new Map(context.reads)
             const imports = new Map<string, ModuleExports>()
             const closure = new Map(context.reads)
@@ -799,6 +879,32 @@ export class Analyzer {
             const typechecks = errors.length || uri.endsWith(".d.tilua")
                 ? { ...configured, noUnusedLocals: false, noUnusedParameters: false }
                 : configured
+            const exportsFrom = (target: string): ModuleExports | undefined => {
+                const targetKey = pathKey(target)
+                const building = request.building.get(targetKey)
+                let exports: ModuleExports | undefined
+                if (isLuauFile(target)) {
+                    exports = this.luau.exportsOf(target)
+                } else if (building) {
+                    // Up the chain: read as its declarations say.
+                    inCycle.set(targetKey, target)
+                    if (building.speculative && key) request.tainted.add(key)
+                    exports = building.module.exports
+                } else {
+                    // Asked for in the middle of this module's types: what
+                    // is there already, or the module started but not
+                    // checked, read as its declarations say until it is.
+                    exports = this.readyExports(target)
+                    if (exports === undefined) {
+                        exports = this.pendingExports(target)
+                        if (exports) inCycle.set(targetKey, target)
+                    }
+                    if (key && request.tainted.has(targetKey)) request.tainted.add(key)
+                }
+                if (exports) imports.set(target, exports)
+                this.restOn(closure, target)
+                return exports
+            }
             const typed = analyzeModuleTypes(program, scopes, {
                 libs,
                 noLib,
@@ -820,28 +926,19 @@ export class Analyzer {
                         }
                         return undefined
                     }
-                    const targetKey = pathKey(target)
-                    const building = request.building.get(targetKey)
-                    let exports: ModuleExports | undefined
-                    if (building) {
-                        // Up the chain: read as its declarations say.
-                        inCycle.set(targetKey, target)
-                        if (building.speculative && key) request.tainted.add(key)
-                        exports = building.module.exports
-                    } else {
-                        // Asked for in the middle of this module's types: what
-                        // is there already, or the module started but not
-                        // checked, read as its declarations say until it is.
-                        exports = this.readyExports(target)
-                        if (exports === undefined) {
-                            exports = this.pendingExports(target)
-                            if (exports) inCycle.set(targetKey, target)
-                        }
-                        if (key && request.tainted.has(targetKey)) request.tainted.add(key)
+                    return exportsFrom(target)
+                },
+                resolveRequire: call => {
+                    if (!path) return undefined
+                    const { target, read } = this.requireTarget(requires, call, path)
+                    for (const [file, text] of read) {
+                        dependencies.set(file, text)
+                        closure.set(file, text)
                     }
-                    if (exports) imports.set(target, exports)
-                    this.restOn(closure, target)
-                    return exports
+                    const exports = target && exportsFrom(target)
+                    if (!exports) return undefined
+                    // What a Luau module returns is all in its `default`.
+                    return isLuauFile(target) ? exports.default : moduleValue(exports)
                 },
             })
             const finish = (): Analysis => {
@@ -855,8 +952,11 @@ export class Analyzer {
                             ...importedSpecifiers(program),
                             ...importExpressions(program).flatMap(e => (e.source.type === "StringLiteral" ? [e.source.value] : [])),
                         ]
-                        for (const specifier of specifiers) {
-                            const { target } = this.importTarget(path, specifier)
+                        const targets = [
+                            ...specifiers.map(specifier => this.importTarget(path, specifier).target),
+                            ...requires.calls.map(call => this.requireTarget(requires, call, path).target),
+                        ]
+                        for (const target of targets) {
                             if (target && !request.building.has(pathKey(target))) this.exportsOf(target)
                         }
                     }
@@ -879,6 +979,7 @@ export class Analyzer {
 
     /** What the module at `path` exports, checking it if it has to be. */
     private exportsOf(path: string): ModuleExports | undefined {
+        if (isLuauFile(path)) return this.luau.exportsOf(path)
         const key = pathKey(path)
         const request = this.request
         const building = request?.building.get(key)
@@ -1002,6 +1103,8 @@ export class Analyzer {
         // Good as it is, against the files as they are now: what it rests on
         // is those, and the next check need look no further.
         for (const file of analysis.closure.keys()) analysis.closure.set(file, this.readFile(file))
+        // A Luau module can require others now, and still export the same.
+        for (const imported of analysis.imports.keys()) if (isLuauFile(imported)) this.restOn(analysis.closure, imported)
         return true
     }
 
@@ -1012,6 +1115,7 @@ export class Analyzer {
      *  request, which is checking whatever is out of date already; a changed
      *  module then reads as `undefined`, which no recorded export equals. */
     private currentExports(path: string, seen: Set<Analysis>): ModuleExports | undefined {
+        if (isLuauFile(path)) return this.luau.exportsOf(path)
         const key = pathKey(path)
         const module = this.modules.get(key)
         if (module && module.analysis.source === this.readFile(path) && this.isFreshWalk(module.analysis, seen)) {

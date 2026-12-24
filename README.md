@@ -49,6 +49,33 @@ module or export is a diagnostic. Open documents are read before disk, so an
 import sees unsaved edits, and a cached result is dropped as soon as anything
 it imports changes.
 
+### Luau files
+
+A `.luau` or `.lua` document is answered from [`luau-parser`](https://www.npmjs.com/package/luau-parser):
+hover, definition, references, rename, completion, signature help, the outline,
+and syntax errors. Type errors are not reported. The classes and globals of the
+host are those of the `index.d.luau` that a type library has beside its
+`index.d.tilua`.
+
+`require` is followed by path (`./x`, `@self/x`, aliases of a `.luaurc`) and by
+instance (`script.Parent.x`, `game:GetService("ReplicatedStorage").x`): through
+the sourcemap that the config's `sourceMap` names, and without one through the
+folders.
+
+The two languages import each other. In tilua, `import { a, Point } from "./lib"`
+finds the values and the `export type`s of a `lib.luau`, and completion offers
+them with the import. In Luau, `require("./shop")` of a `shop.tilua` is a table of
+what it exports, a default export under `default`.
+
+`require` works in a `.tilua` as well, for a module of either language: it has
+the type of what the module returns. It is compiled as written, so its path means
+what it does in Luau: in an `init.tilua`, `./x` is beside the folder. It gives
+values only; types are for `import`. One that is not found is `unknown`, and is
+no error. If both files are there, it is the `.tilua`, which the other one was
+compiled from. Where they import each other in a circle, what Luau requires is
+`unknown`. A rename in a Luau file changes every Luau file of the project, and is
+refused for what a `.tilua` file imports or declares.
+
 ## Calling it directly
 
 A feature is `(analysis, position) -> answer`. Nothing in `features/` opens a
@@ -84,6 +111,7 @@ src/
   analysis.ts     parse -> scopes -> types, cached per document version
   ast-utils.ts    1-based spans <-> 0-based LSP positions, position -> node
   features/       one file per feature; plain functions, no LSP plumbing
+  luau/           the same for Luau files, and the types that cross over
 ```
 
 ### Speculative parsing
@@ -128,12 +156,13 @@ draw the buttons is still a proposed one.
 <!-- compatibility:start -->
 ## Compatibility
 
-`@tilua/language-server@15.3.0` works with these tilua packages. *Released with* is the
+`@tilua/language-server@15.4.0` works with these tilua packages. *Released with* is the
 version it was built and tested against.
 
 | Package | Range | Released with | |
 | --- | --- | --- | --- |
-| `@tilua/parser` | `^15.3.0` | 15.3.0 | dependency |
+| `@tilua/luau-interop` | `^1.0.0` | 1.0.0 | dependency |
+| `@tilua/parser` | `^15.4.0` | 15.4.0 | dependency |
 <!-- compatibility:end -->
 
 ## Development
@@ -144,5 +173,5 @@ npm test          # features in-process, then the built binary over stdio
 npm run build
 ```
 
-`scripts/test.ts` marks the cursor with `‸` in each fixture (not `|` — that is
+`scripts/test.ts` and `scripts/luau.ts` mark the cursor with `‸` in each fixture (not `|` — that is
 the union operator). `scripts/e2e.ts` speaks real LSP to `dist/cli.js`.

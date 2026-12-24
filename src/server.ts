@@ -3,7 +3,8 @@
  *
  * Every handler is the same three steps — get the cached analysis for the
  * document, ask one feature module a question, hand back the answer. The
- * thinking lives in `features/`; nothing here knows about tilua.
+ * thinking lives in `features/`, and for Luau files in `luau/`; nothing here
+ * knows about either language.
  */
 import {
     CodeActionKind, createConnection, DiagnosticSeverity, ProposedFeatures, TextDocuments, TextDocumentSyncKind,
@@ -23,6 +24,9 @@ import { documentSymbols } from "./features/symbols.js"
 import { semanticTokens, semanticTokensLegend } from "./features/semanticTokens.js"
 import { quickFixes } from "./features/quickFixes.js"
 import { inlayHints } from "./features/inlayHints.js"
+import * as luau from "./luau/features.js"
+import { completion as luauCompletion } from "./luau/completion.js"
+import { isLuauDocument } from "./luau/workspace.js"
 
 export interface ServerOptions extends AnalyzerOptions {}
 
@@ -86,7 +90,7 @@ export function createServer(connection: Connection, options: ServerOptions = {}
 
     // --- semantic highlighting ---------------------------------------------
     connection.languages.semanticTokens.on(p => withDocument(
-        p.textDocument.uri, d => semanticTokens(analyzer.get(d)), { data: [] },
+        p.textDocument.uri, d => isLuauDocument(d) ? { data: [] } : semanticTokens(analyzer.get(d)), { data: [] },
     ))
 
     // --- diagnostics -------------------------------------------------------
@@ -96,6 +100,12 @@ export function createServer(connection: Connection, options: ServerOptions = {}
     const publishAll = (): void => analyzer.sweep(() => {
         const problems = new Map<string, ConfigProblem[]>()
         for (const document of documents.all()) {
+            if (isLuauDocument(document)) {
+                void connection.sendDiagnostics({
+                    uri: document.uri, version: document.version, diagnostics: luau.diagnostics(analyzer.getLuau(document)),
+                })
+                continue
+            }
             const analysis = analyzer.get(document)
             void connection.sendDiagnostics({
                 uri: document.uri,
@@ -195,8 +205,11 @@ export function createServer(connection: Connection, options: ServerOptions = {}
         return document ? analyzer.sweep(() => f(document)) : fallback
     }
 
+    const hoverAt = (d: TextDocument, position: Position, depth: number) =>
+        isLuauDocument(d) ? luau.hover(analyzer.getLuau(d), position, depth) : hover(analyzer.get(d), position, depth)
+
     connection.onHover(p => withDocument(
-        p.textDocument.uri, d => hover(analyzer.get(d), p.position), null,
+        p.textDocument.uri, d => hoverAt(d, p.position, 0), null,
     ))
 
     // The same hover, at a level the editor asks for. LSP has no way to say
@@ -207,12 +220,13 @@ export function createServer(connection: Connection, options: ServerOptions = {}
         position: Position
         depth?: number
     }) => withDocument(
-        p.textDocument.uri, d => hover(analyzer.get(d), p.position, Math.max(0, p.depth ?? 0)), null,
+        p.textDocument.uri, d => hoverAt(d, p.position, Math.max(0, p.depth ?? 0)), null,
     ))
 
     connection.onDefinition(p => withDocument(
         p.textDocument.uri,
         d => {
+            if (isLuauDocument(d)) return luau.definition(analyzer, analyzer.getLuau(d), p.position)
             const analysis = analyzer.get(d)
             // Inside an import, the definition is in the other module.
             const across = importDefinition(analyzer, analysis, p.position)
@@ -223,29 +237,33 @@ export function createServer(connection: Connection, options: ServerOptions = {}
 
     connection.onReferences(p => withDocument(
         p.textDocument.uri,
-        d => references(analyzer.get(d), p.position, p.context.includeDeclaration),
+        d => isLuauDocument(d)
+            ? luau.references(analyzer, analyzer.getLuau(d), p.position, p.context.includeDeclaration)
+            : references(analyzer.get(d), p.position, p.context.includeDeclaration),
         [],
     ))
 
     connection.onDocumentHighlight(p => withDocument(
-        p.textDocument.uri, d => highlights(analyzer.get(d), p.position), [],
+        p.textDocument.uri, d => isLuauDocument(d) ? luau.highlights(analyzer.getLuau(d), p.position) : highlights(analyzer.get(d), p.position), [],
     ))
 
     connection.onDocumentSymbol(p => withDocument(
-        p.textDocument.uri, d => documentSymbols(analyzer.get(d)), [],
+        p.textDocument.uri, d => isLuauDocument(d) ? luau.documentSymbols(analyzer.getLuau(d)) : documentSymbols(analyzer.get(d)), [],
     ))
 
     connection.onPrepareRename(p => withDocument(
         p.textDocument.uri,
         d => {
-            const prepared = prepareRename(analyzer.get(d), p.position)
+            const prepared = isLuauDocument(d) ? luau.prepareRename(analyzer.getLuau(d), p.position) : prepareRename(analyzer.get(d), p.position)
             return prepared ? { range: prepared.range, placeholder: prepared.placeholder } : null
         },
         null,
     ))
 
     connection.onRenameRequest(p => withDocument(
-        p.textDocument.uri, d => rename(analyzer.get(d), p.position, p.newName), null,
+        p.textDocument.uri, d => isLuauDocument(d)
+            ? luau.rename(analyzer, analyzer.getLuau(d), p.position, p.newName)
+            : rename(analyzer.get(d), p.position, p.newName), null,
     ))
 
     // Modules completion had no time to analyze are done between requests,
@@ -262,8 +280,10 @@ export function createServer(connection: Connection, options: ServerOptions = {}
 
     connection.onCompletion(p => {
         if (p.context?.triggerCharacter === " "
-            && !withDocument(p.textDocument.uri, d => spaceAsksForParam(d, p.position), false)) return []
-        const items = withDocument(p.textDocument.uri, d => completion(analyzer, d, p.position), [])
+            && !withDocument(p.textDocument.uri, d => !isLuauDocument(d) && spaceAsksForParam(d, p.position), false)) return []
+        const items = withDocument(p.textDocument.uri, d => isLuauDocument(d)
+            ? luauCompletion(analyzer.getLuau(d), p.position, p.context?.triggerCharacter)
+            : completion(analyzer, d, p.position), [])
         const incomplete = analyzer.warmPending
         warmSoon()
         // Incomplete: asked again on the next keystroke, by when the
@@ -272,17 +292,17 @@ export function createServer(connection: Connection, options: ServerOptions = {}
     })
 
     connection.onSignatureHelp(p => withDocument(
-        p.textDocument.uri, d => signatureHelp(analyzer, d, p.position), null,
+        p.textDocument.uri, d => isLuauDocument(d) ? luau.signatureHelp(analyzer.getLuau(d), p.position) : signatureHelp(analyzer, d, p.position), null,
     ))
 
     connection.languages.inlayHint.on(p => withDocument(
-        p.textDocument.uri, d => inlayHints(analyzer.get(d), p.range), [],
+        p.textDocument.uri, d => isLuauDocument(d) ? [] : inlayHints(analyzer.get(d), p.range), [],
     ))
 
     // The fixes ride on the diagnostics the editor hands back. Only one that
     // can be made all over the file asks for the rest of them.
     connection.onCodeAction(p => quickFixes(p.textDocument.uri, p.context.diagnostics, () => withDocument(
-        p.textDocument.uri, d => diagnostics(analyzer.get(d)), [],
+        p.textDocument.uri, d => isLuauDocument(d) ? [] : diagnostics(analyzer.get(d)), [],
     )))
 
     documents.listen(connection)

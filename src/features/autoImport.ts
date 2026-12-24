@@ -10,11 +10,13 @@
  * The inserted line is an `additionalTextEdits` of the item, so nothing
  * happens until the item is actually accepted.
  */
+import { isLuauFile } from "@tilua/luau-interop"
 import { readdirSync } from "node:fs"
 import { dirname, join, relative, resolve } from "node:path"
 import { CompletionItemKind, type CompletionItem, type Position, type TextEdit } from "vscode-languageserver"
-import type { ImportStatement, TiluaConfig, Statement } from "@tilua/parser"
+import { isIdentifier, type ImportStatement, type TiluaConfig, type Statement } from "@tilua/parser"
 import { pathOfUri, samePath, type Analysis, type Analyzer } from "../analysis.js"
+import { luauFilesOf } from "../luau/files.js"
 import { docItem, firstLineOf } from "./docs.js"
 import { signaturesOf } from "./members.js"
 
@@ -30,14 +32,15 @@ export function importItems(
     if (!from) return []
     const config = analysis.project.config
     const items: CompletionItem[] = []
-    for (const file of projectFiles(config?.directory ?? dirname(from))) {
+    for (const file of projectFiles(config?.directory ?? dirname(from), config, path => analyzer.readFile(path))) {
         if (samePath(file, from)) continue
         const exports = analyzer.listedExportsAt(file)
         if (!exports) continue
         const names = typePosition ? [...exports.types.keys()] : [...exports.values.keys()]
         const specifier = specifierFor(from, file, config)
         for (const name of names) {
-            if (taken.has(name)) continue
+            // A table of Luau's can have any string as a key.
+            if (taken.has(name) || !isIdentifier(name)) continue
             const type = typePosition ? exports.types.get(name)?.type : exports.values.get(name)
             items.push({
                 label: name,
@@ -198,8 +201,9 @@ function samePathOrUndefined(a: string | undefined, b: string): boolean {
  *  path would have to climb out of the folder, else relatively. */
 function specifierFor(from: string, target: string, config: TiluaConfig | undefined): string {
     const withoutExtension = (path: string): string => {
-        const bare = path.replace(/\\/g, "/").replace(/\.tilua$/, "")
-        return bare.endsWith("/index") ? bare.slice(0, -"/index".length) : bare
+        const bare = path.replace(/\\/g, "/").replace(/\.(?:tilua|luau?)$/, "")
+        const folder = isLuauFile(path) ? "/init" : "/index"
+        return bare.endsWith(folder) ? bare.slice(0, -folder.length) : bare
     }
     let relativePath = withoutExtension(relative(dirname(from), target))
     if (!relativePath.startsWith(".")) relativePath = `./${relativePath}`
@@ -224,9 +228,9 @@ const FILE_LIMIT = 2000
 const LISTING_TTL = 3000
 const listings = new Map<string, { at: number; files: string[] }>()
 
-/** The project's `.tilua` modules — not definitions files, not
+/** The project's modules, those in Luau after tilua's — not scripts, not definitions files, not
  *  `node_modules`, not hidden folders. Listed at most every few seconds. */
-function projectFiles(root: string): string[] {
+function projectFiles(root: string, config: TiluaConfig | undefined, readFile: (path: string) => string | undefined): string[] {
     const cached = listings.get(root)
     if (cached && Date.now() - cached.at < LISTING_TTL) return cached.files
     const files: string[] = []
@@ -247,6 +251,7 @@ function projectFiles(root: string): string[] {
         }
     }
     walk(root, 0)
+    files.push(...luauFilesOf(config, readFile).filter(path => !/\.(?:server|client)\.luau?$/i.test(path)).slice(0, FILE_LIMIT - files.length))
     listings.set(root, { at: Date.now(), files })
     return files
 }
