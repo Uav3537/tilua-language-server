@@ -52,10 +52,19 @@ it imports changes.
 ### Luau files
 
 A `.luau` or `.lua` document is answered from [`luau-parser`](https://www.npmjs.com/package/luau-parser):
-hover, definition, references, rename, completion, signature help, the outline,
-and syntax errors. Type errors are not reported. The classes and globals of the
-host are those of the `index.d.luau` that a type library has beside its
+hover, definition, references, rename, completion, signature help, semantic
+highlighting, inlay hints, the outline, and errors: those of syntax, of a
+`.d.luau` too, and of types. The classes and globals of the host are those of the `index.d.luau` that a type library has beside its
 `index.d.tilua`.
+
+A type error is an error under `--!strict`, a warning without it, and not shown
+under `--!nocheck` or in the `outDir` of a build. Only what is certain is one, so
+Luau's own checker can say more; types that are not known are not reported where
+no type library has definitions for Luau.
+
+Completion offers the project's modules and Roblox's services, and writes the
+`local Shop = require("./Shop")` at the top. A file that requires by instance gets
+`require(script.Parent.Shop)`.
 
 `require` is followed by path (`./x`, `@self/x`, aliases of a `.luaurc`) and by
 instance (`script.Parent.x`, `game:GetService("ReplicatedStorage").x`): through
@@ -73,8 +82,14 @@ what it does in Luau: in an `init.tilua`, `./x` is beside the folder. It gives
 values only; types are for `import`. One that is not found is `unknown`, and is
 no error. If both files are there, it is the `.tilua`, which the other one was
 compiled from. Where they import each other in a circle, what Luau requires is
-`unknown`. A rename in a Luau file changes every Luau file of the project, and is
-refused for what a `.tilua` file imports or declares.
+`unknown`.
+
+A rename changes every file of the project that has the name, in both languages
+and from either: what a module exports, where it is imported, `lib.name` and the
+types. References find the same. A rename is refused, and says why, where it
+would leave something behind: a tilua file that has a syntax error, a name that
+is taken in a file that imports it, or a field of a type from a Luau module that
+tilua imports.
 
 ## Calling it directly
 
@@ -156,12 +171,12 @@ draw the buttons is still a proposed one.
 <!-- compatibility:start -->
 ## Compatibility
 
-`@tilua/language-server@15.4.0` works with these tilua packages. *Released with* is the
+`@tilua/language-server@15.5.0` works with these tilua packages. *Released with* is the
 version it was built and tested against.
 
 | Package | Range | Released with | |
 | --- | --- | --- | --- |
-| `@tilua/luau-interop` | `^1.0.0` | 1.0.0 | dependency |
+| `@tilua/luau-interop` | `^1.1.0` | 1.1.0 | dependency |
 | `@tilua/parser` | `^15.4.0` | 15.4.0 | dependency |
 <!-- compatibility:end -->
 

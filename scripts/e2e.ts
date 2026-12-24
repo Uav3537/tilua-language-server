@@ -183,6 +183,21 @@ check("the type error is among them",
     check("luau: a syntax error, and a type error in the tilua file that imports it", [problems(luau), problems(main)], [["luau"], ["tilua"]])
 }
 
+// Colours, and what is wrong with the config where only a Luau file is open.
+{
+    const folder = join(root, "luau-only")
+    mkdirSync(folder)
+    const config = join(folder, "tilua.config.json")
+    writeFileSync(config, JSON.stringify({ types: ["missing-library"], paths: {} }))
+    const only = pathToFileURL(join(folder, "only.luau")).href
+    notify("textDocument/didOpen", { textDocument: { uri: only, languageId: "luau", version: 1, text: "local a = 1\n" } })
+    const coloured = await request("textDocument/semanticTokens/full", { textDocument: { uri: only } })
+    check("luau: colours", coloured.result?.data, [0, 6, 1, 5, 1])
+    const name = pathToFileURL(config).href.toLowerCase()
+    const shown = notifications.filter(n => n.method === "textDocument/publishDiagnostics" && decodeURIComponent(n.params.uri).toLowerCase() === decodeURIComponent(name))
+    check("luau: a problem with the config", shown.at(-1)?.params.diagnostics.map((d: { code: string }) => d.code), ["config"])
+}
+
 await request("shutdown", null)
 notify("exit", null)
 rmSync(root, { recursive: true, force: true })

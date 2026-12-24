@@ -230,7 +230,7 @@ const listings = new Map<string, { at: number; files: string[] }>()
 
 /** The project's modules, those in Luau after tilua's — not scripts, not definitions files, not
  *  `node_modules`, not hidden folders. Listed at most every few seconds. */
-function projectFiles(root: string, config: TiluaConfig | undefined, readFile: (path: string) => string | undefined): string[] {
+export function projectFiles(root: string, config: TiluaConfig | undefined, readFile: (path: string) => string | undefined): string[] {
     const cached = listings.get(root)
     if (cached && Date.now() - cached.at < LISTING_TTL) return cached.files
     const files: string[] = []

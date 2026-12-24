@@ -348,6 +348,12 @@ export class Analyzer {
         return this.sweep(() => openLuau(this.luau, document))
     }
 
+    /** The Luau file at `path`, open or not, if there is one. */
+    getLuauAt(path: string): LuauDocument | undefined {
+        const text = this.readFile(path)
+        return text === undefined ? undefined : this.sweep(() => openLuau(this.luau, { uri: uriOfPath(path), getText: () => text }))
+    }
+
     /** The analysis of the Luau module at `path`. */
     luauModuleAt(path: string) {
         return this.sweep(() => this.luau.projectOf(path).analysisAt(path))

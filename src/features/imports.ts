@@ -244,7 +244,7 @@ export function importDefinition(
 }
 
 /** Where the module at `target` declares `name`, or else its start. */
-function locationIn(analyzer: Analyzer, target: string, name?: string): Location {
+export function locationIn(analyzer: Analyzer, target: string, name?: string): Location {
     const fileStart: Location = {
         uri: uriOfPath(target),
         range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } },
@@ -261,7 +261,7 @@ type Node = Expression | ObjectPatternProperty
 /** The module that a `require` names, and a name read from a module that is a
  *  value: `lib.twice` and `const { twice } = lib`, where `lib` is what a
  *  `require`, an `import()` or an `import * as` gave. */
-function moduleMemberDefinition(analyzer: Analyzer, analysis: Analysis, path: readonly Spanned[]): Location | undefined {
+export function moduleMemberDefinition(analyzer: Analyzer, analysis: Analysis, path: readonly Spanned[]): Location | undefined {
     const at = path.length - 1
     const node = path[at] as unknown as Node
     const parent = path[at - 1] as unknown as Node | undefined

@@ -98,6 +98,6 @@ export function rename(analysis: Analysis, position: Position, newName: string):
     return { changes: { [analysis.uri]: edits } }
 }
 
-function renamable(binding: Binding): boolean {
+export function renamable(binding: Binding): boolean {
     return !binding.isBuiltin && !!binding.declarationNode && !isImplicit(binding.declarationNode)
 }

@@ -6,6 +6,8 @@ import {
     type BaseNode, type Expression, type Node, type Property, type StringLiteral, type TableExpression, type Type,
 } from "luau-parser"
 import { requirePathItems } from "../features/imports.js"
+import type { Analyzer } from "../analysis.js"
+import { requireItems, serviceItems } from "./autoRequire.js"
 import { docsMarkdown, functionsOf, isFunctionType, toLuauPosition } from "./features.js"
 import type { LuauDocument } from "./workspace.js"
 
@@ -16,7 +18,7 @@ const KEYWORDS = [
 
 const isName = (name: string): boolean => /^[A-Za-z_]\w*$/.test(name)
 
-export function completion(document: LuauDocument, position: Position, trigger?: string): CompletionItem[] {
+export function completion(analyzer: Analyzer, document: LuauDocument, position: Position, trigger?: string): CompletionItem[] {
     const { program, analysis } = document
     const at = toLuauPosition(position)
     if (program.comments?.some(c => isInComment(c, at))) return []
@@ -42,7 +44,7 @@ export function completion(document: LuauDocument, position: Position, trigger?:
         || parent?.type === "TableFieldPositional" && parent.value === node)
     const keys = isKey ? keyItems(document, table, node) : []
     if (parent?.type === "TableFieldNamed" && parent.name === node) return keys
-    return [...keys, ...nameItems(document, at)]
+    return [...keys, ...nameItems(analyzer, document, at)]
 }
 
 function isInComment({ raw, line, column }: { raw: string } & BaseNode, at: { line: number; column: number }): boolean {
@@ -124,7 +126,8 @@ function keyItems({ analysis, project }: LuauDocument, table: TableExpression, n
         .map(([name, p]) => ({ ...item(name, p.type, docsMarkdown(project.checker.docsOf(p)), true), sortText: `0${name}` }))
 }
 
-function nameItems({ analysis, project }: LuauDocument, at: { line: number; column: number }): CompletionItem[] {
+function nameItems(analyzer: Analyzer, document: LuauDocument, at: { line: number; column: number }): CompletionItem[] {
+    const { analysis, project } = document
     const items = new Map<string, CompletionItem>()
     for (const [name, node] of analysis.variablesAt(at)) {
         items.set(name, { ...item(name, analysis.typeOf(node), docsMarkdown(analysis.docsOf(node))), sortText: `1${name}` })
@@ -132,8 +135,10 @@ function nameItems({ analysis, project }: LuauDocument, at: { line: number; colu
     for (const name of project.checker.globalNames) {
         if (!items.has(name)) items.set(name, { ...item(name, project.checker.globalType(name)!, undefined), sortText: `2${name}` })
     }
+    const taken = new Set(items.keys())
+    const added = [...requireItems(analyzer, document, taken), ...serviceItems(document, taken)]
     for (const word of KEYWORDS) if (!items.has(word)) items.set(word, { label: word, kind: CompletionItemKind.Keyword, sortText: `3${word}` })
-    return [...items.values()]
+    return [...items.values(), ...added]
 }
 
 /** The module path of a `require`, or the strings that fit. */

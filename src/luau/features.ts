@@ -1,23 +1,27 @@
 /**
  * What the editor asks about a Luau file: hover, definitions, references,
- * rename, signature help, the outline and syntax errors. Completion is next
- * door. The types are `luau-parser`'s; what is wrong with them is not reported.
+ * rename, signature help, the outline and errors. Completion is next door. The
+ * types, and what is wrong with them, are `luau-parser`'s.
  */
 import {
-    DiagnosticSeverity, DocumentHighlightKind, LSPErrorCodes, ResponseError, SymbolKind,
+    DiagnosticSeverity, DocumentHighlightKind, SymbolKind,
     type Diagnostic, type DocumentHighlight, type DocumentSymbol, type Location, type MarkupContent, type Position, type Range,
-    type SignatureHelp, type TextEdit, type WorkspaceEdit,
+    type SignatureHelp, type WorkspaceEdit,
 } from "vscode-languageserver"
 import {
-    nodesAt, packToString, tokenize, typeToString,
+    nodesAt, packToString, typeToString,
     type BaseNode, type CallExpression, type Docs, type ExternalDeclaration, type FunctionType, type Location as LuauLocation,
-    type MethodCallExpression, type Node, type Position as LuauPosition, type Statement, type Type,
+    type MethodCallExpression, type Node, type Position as LuauPosition, type Program, type Statement, type Type,
 } from "luau-parser"
 import { definitionPathOf, isLuauFile, type TiluaDeclaration } from "@tilua/luau-interop"
-import { pathKey, uriOfPath, type Analyzer } from "../analysis.js"
+import { isIdentifier } from "@tilua/parser"
+import { relative, sep } from "node:path"
+import { pathKey, pathOfUri, uriOfPath, type Analyzer } from "../analysis.js"
 import { toRange } from "../ast-utils.js"
 import { exportDeclaration } from "../features/imports.js"
 import type { DetailedHover } from "../features/hover.js"
+import { editsOf, refusal, resolveExport, samePlace, sitesOfExport, type Export } from "../features/rename.js"
+import { isLuauName } from "./references.js"
 import { luauFilesOf, tiluaFilesOf } from "./files.js"
 import { uriOfModule, type LuauDocument } from "./workspace.js"
 
@@ -113,6 +117,8 @@ function nameOf(node: Node): string | undefined {
     return "name" in node && typeof node.name === "string" ? node.name : undefined
 }
 
+const simpleNameOf = (node: Node): string | undefined => node.type === "TypeReference" ? node.base : nameOf(node)
+
 /** Where the name of a node is, without its annotation or its arguments. */
 function nameRange(node: Node): Range {
     if ("nameSpan" in node && node.nameSpan) return toRange(node.nameSpan)
@@ -195,7 +201,7 @@ function tiluaLocation(analyzer: Analyzer, declaration: ExternalDeclaration): Lo
     return found ? { uri: found.uri, range: toRange(found.node) } : { uri: uriOfPath(path), range: FILE_START }
 }
 
-function locationOf(document: LuauDocument, { id, file, node, nameSpan }: LuauLocation): Location | null {
+export function locationOf(document: LuauDocument, { id, file, node, nameSpan }: LuauLocation): Location | null {
     const definitions = definitionPathOf(file)
     const uri = id === document.analysis.id ? document.uri
         : id !== undefined ? uriOfModule(document.project, id)
@@ -221,7 +227,7 @@ export function luauExportLocation(analyzer: Analyzer, path: string, name: strin
 }
 
 /** Every place in the project's Luau files that has what is at a position. */
-function sitesOf(analyzer: Analyzer, document: LuauDocument, node: Node): LuauLocation[] {
+export function sitesOf(analyzer: Analyzer, document: LuauDocument, node: Node): LuauLocation[] {
     document.project.load(luauFilesOf(document.project.config, path => analyzer.readFile(path)))
     return document.analysis.referencesTo(node)
 }
@@ -229,12 +235,33 @@ function sitesOf(analyzer: Analyzer, document: LuauDocument, node: Node): LuauLo
 export function references(analyzer: Analyzer, document: LuauDocument, position: Position, includeDeclaration: boolean): Location[] {
     const at = nameAt(document, position)
     if (!at) return []
-    const sites = sitesOf(analyzer, document, at.node)
     const target = document.analysis.definitionOf(at.node)
-    const found = sites.filter(s => includeDeclaration || !target || "external" in target || s.node !== target.node)
+    const exported = target && exportOf(analyzer, document, target, simpleNameOf(at.node))
+    if (exported) {
+        return sitesOfExport(analyzer, exported, document.uri).filter(s => includeDeclaration || !samePlace(s, exported.declaration))
+            .map(({ uri, range }) => ({ uri, range }))
+    }
+    const found = sitesOf(analyzer, document, at.node).filter(s => includeDeclaration || !target || "external" in target || s.node !== target.node)
         .flatMap(s => locationOf(document, s) ?? [])
     const declared = includeDeclaration && target && "external" in target ? tiluaLocation(analyzer, target) : null
     return declared ? [declared, ...found] : found
+}
+
+/** What a name in a Luau file is to tilua, if a tilua file declares it, or
+ *  imports the module that does. */
+function exportOf(analyzer: Analyzer, document: LuauDocument, target: LuauLocation | ExternalDeclaration, name: string | undefined): Export | undefined {
+    if ("external" in target) {
+        const { path, name: exported } = target.external as TiluaDeclaration
+        const declaration = exported === "default" ? undefined : resolveExport(analyzer, path, exported)
+        return declaration && { name: exported, declaration }
+    }
+    const declaration = target.id !== undefined && name !== undefined && !isLocal(target) ? locationOf(document, target) : null
+    if (!declaration) return undefined
+    for (const { module } of importsOfTilua(analyzer, document)) {
+        const location = luauExportLocation(analyzer, module, name!)
+        if (location && samePlace(location, declaration)) return { name: name!, declaration: location }
+    }
+    return undefined
 }
 
 export function highlights(document: LuauDocument, position: Position): DocumentHighlight[] {
@@ -251,39 +278,45 @@ export function highlights(document: LuauDocument, position: Position): Document
 // Rename
 // ------------------------------------------------------------
 
-/** What can be renamed at a position. Not what another language or a type
- *  library declares: the declaration would keep its name. */
+/** What can be renamed at a position. Not what a type library declares: the
+ *  declaration would keep its name. */
 function renamableAt(document: LuauDocument, position: Position) {
     const at = nameAt(document, position)
     const target = at && document.analysis.definitionOf(at.node)
     if (!at || !target) return undefined
-    if ("external" in target) throw refusal("This is declared in tilua: rename it there, and here by hand")
+    if ("external" in target) {
+        const { path, name } = target.external as TiluaDeclaration
+        if (name === "default") throw refusal("A default export has no name to change")
+        if (/[\\/]node_modules[\\/]|\.d\.tilua$/i.test(path)) return undefined
+        return { node: at.node, target }
+    }
     return target.id === undefined ? undefined : { node: at.node, target }
 }
-
-const refusal = (message: string) => new ResponseError(LSPErrorCodes.RequestFailed, message)
 
 export function prepareRename(document: LuauDocument, position: Position): { range: Range; placeholder: string } | null {
     const found = renamableAt(document, position)
     if (!found) return null
-    const placeholder = found.node.type === "TypeReference" ? found.node.base : nameOf(found.node)!
-    return { range: nameRange(found.node), placeholder }
+    return { range: nameRange(found.node), placeholder: simpleNameOf(found.node)! }
 }
 
 export function rename(analyzer: Analyzer, document: LuauDocument, position: Position, newName: string): WorkspaceEdit | null {
     const found = renamableAt(document, position)
     if (!found) return null
-    if (!isName(newName)) throw refusal(`'${newName}' is not a name in Luau`)
-    if (!isLocal(found.target)) {
-        const importer = tiluaImporter(analyzer, document, found.target.id!)
-        if (importer) throw refusal(`${importer} imports the module that declares this, and renaming across languages is not supported yet`)
+    if (!isLuauName(newName)) throw refusal(`'${newName}' is not a name in Luau`)
+    const { target } = found
+    const exported = exportOf(analyzer, document, target, simpleNameOf(found.node))
+    if (exported) {
+        if (!isIdentifier(newName)) throw refusal(`'${newName}' is not a name in tilua`)
+        return editsOf(sitesOfExport(analyzer, exported, document.uri, newName), newName, document.uri)
     }
-    const changes: Record<string, TextEdit[]> = {}
-    for (const site of sitesOf(analyzer, document, found.node)) {
-        const location = site.nameSpan && locationOf(document, site)
-        if (location) (changes[location.uri] ??= []).push({ range: location.range, newText: newName })
+    if ("external" in target) throw refusal("Where tilua declares this was not found")
+    if (!isLocal(target)) {
+        // Such as a field of a type: what tilua does with one is not looked for.
+        const importer = importsOfTilua(analyzer, document).find(({ module }) => pathKey(module) === target.id)
+        if (importer) throw refusal(`${relative(document.project.config!.rootDir, importer.file)} imports the module that declares this, which it does not export by this name`)
     }
-    return { changes }
+    const sites = sitesOf(analyzer, document, found.node).flatMap(s => s.nameSpan ? locationOf(document, s) ?? [] : [])
+    return editsOf(sites, newName, document.uri)
 }
 
 /** Whether nothing outside of the file can have the name. */
@@ -297,19 +330,13 @@ function isLocal({ node, file }: LuauLocation): boolean {
     return parent?.type === "LocalFunctionStatement" && !parent.isExported
 }
 
-/** A tilua file that imports the Luau module `id`. */
-function tiluaImporter(analyzer: Analyzer, { project }: LuauDocument, id: string): string | undefined {
-    const files = tiluaFilesOf(project.config, path => analyzer.readFile(path))
-    return files.find(file => project.linksOf(file).some(link => isLuauFile(link) && pathKey(link) === id))
-}
-
-function isName(name: string): boolean {
-    try {
-        const [token, ...rest] = tokenize(name)
-        return token.type === "Identifier" && rest.every(t => t.type === "EOF") && token.value === name
-    } catch {
-        return false
+/** The Luau modules that tilua files import, each with one that does. */
+function importsOfTilua(analyzer: Analyzer, { project }: LuauDocument): { module: string; file: string }[] {
+    const found = new Map<string, { module: string; file: string }>()
+    for (const file of tiluaFilesOf(project.config, path => analyzer.readFile(path))) {
+        for (const module of project.linksOf(file)) if (isLuauFile(module) && !found.has(pathKey(module))) found.set(pathKey(module), { module, file })
     }
+    return [...found.values()]
 }
 
 // ------------------------------------------------------------
@@ -368,7 +395,7 @@ export function signatureHelp(document: LuauDocument, position: Position): Signa
 }
 
 // ------------------------------------------------------------
-// Outline and syntax errors
+// Outline and errors
 // ------------------------------------------------------------
 
 export function documentSymbols({ program, analysis }: LuauDocument): DocumentSymbol[] {
@@ -393,10 +420,32 @@ export function documentSymbols({ program, analysis }: LuauDocument): DocumentSy
     return inside(program.body.statements, true)
 }
 
-export function diagnostics({ errors }: LuauDocument): Diagnostic[] {
-    return errors.map(({ text, line, column, end }) => {
+/** Whether the file starts with `--!strict` or the like. */
+function hasMode({ body, comments }: Program, mode: "strict" | "nocheck"): boolean {
+    const first = body.statements[0]
+    return comments?.some(c => c.value.trim() === `!${mode}` && (!first || c.line.start < first.line.start)) ?? false
+}
+
+/** Whether a build wrote the file: what is wrong is said where it came from. */
+function isOutput({ uri, project: { config } }: LuauDocument): boolean {
+    const path = pathOfUri(uri)
+    if (!path || config?.output !== "files" || pathKey(config.outDir) === pathKey(config.rootDir)) return false
+    return pathKey(path).startsWith(pathKey(config.outDir) + sep)
+}
+
+export function diagnostics(document: LuauDocument): Diagnostic[] {
+    const { program, errors, analysis, project, declarations } = document
+    const syntax = errors.map(({ text, line, column, end }) => {
         const range = toRange({ line: { start: line, end: end.line }, column: { start: column, end: end.column } })
         if (range.start.line === range.end.line && range.start.character >= range.end.character) range.end.character = range.start.character + 1
         return { range, severity: DiagnosticSeverity.Error, source: "luau", code: "syntax", message: text }
     })
+    if (declarations || hasMode(program, "nocheck") || isOutput(document)) return syntax
+    // Luau itself asks for less in a file that does not say `--!strict`.
+    const severity = hasMode(program, "strict") ? DiagnosticSeverity.Error : DiagnosticSeverity.Warning
+    const types = analysis.errors.flatMap(({ code, message, node }) =>
+        // Without the definitions of a host, any type can be one of its.
+        !node.line || code === "unknown-type" && project.definitions.length === 0 ? []
+            : [{ range: toRange(node as BaseNode), severity, source: "luau", code, message }])
+    return [...syntax, ...types]
 }

@@ -15,6 +15,10 @@ import { hover as tiluaHover } from "../src/features/hover.js"
 import { importCompletion, importDefinition } from "../src/features/imports.js"
 import { completion as tiluaCompletion } from "../src/features/completion.js"
 import { completion } from "../src/luau/completion.js"
+import { inlayHints } from "../src/luau/inlayHints.js"
+import { prepareRename as tiluaPrepareRename, references as tiluaReferences, rename as tiluaRename } from "../src/features/rename.js"
+import { semanticTokens } from "../src/luau/semanticTokens.js"
+import { semanticTokensLegend } from "../src/features/semanticTokens.js"
 import { definition, diagnostics, documentSymbols, highlights, hover, prepareRename, references, rename, signatureHelp } from "../src/luau/features.js"
 
 let passed = 0
@@ -82,7 +86,7 @@ function project(files: Record<string, string>, config: Record<string, unknown> 
                 return [relative(folder, path), TextDocument.applyEdits(TextDocument.create(uri, "luau", 1, text), edits)]
             }).sort())
         }),
-        labels: (trigger?: string) => ask(() => completion(analyzer.getLuau(main), cursor, trigger).map(i => i.label)),
+        labels: (trigger?: string) => ask(() => completion(analyzer, analyzer.getLuau(main), cursor, trigger).map(i => i.label)),
         signature: () => ask(() => signatureHelp(analyzer.getLuau(main), cursor)),
         problems: (d: TextDocument) => ask(() => tiluaDiagnostics(analyzer.get(d)).filter(p => p.code !== "unused").map(p => p.message)),
         tiluaHover: (d: TextDocument, line: number, character: number) =>
@@ -144,7 +148,99 @@ check("signature help", [
 
 check("outline", (() => { const p = one("‸local a = 1\nlocal function f() local function g() end end\nfunction M.x:y() end\nexport type T = {}"); return p.analyzer.sweep(() => documentSymbols(p.analyzer.getLuau(p.main)).map(s => [s.name, s.children?.map(c => c.name)])) })(),
     [["a", null], ["f", ["g"]], ["M.x:y", null], ["T", null]])
-check("syntax errors, and nothing about types", (() => { const p = one("‸local a: number = 'text'\nlocal b = = 1"); return p.analyzer.sweep(() => diagnostics(p.analyzer.getLuau(p.main)).map(d => d.range.start)) })(), [{ line: 1, character: 10 }])
+{
+    const problems = (source: string, path = "main.luau", config?: Record<string, unknown>) => {
+        const p = project({ [path]: `‸${source}` }, config)
+        return p.analyzer.sweep(() => diagnostics(p.analyzer.getLuau(p.main)).map(d => [d.range.start.line, d.code, d.severity]))
+    }
+    check("errors: syntax", problems("local a = 1\nlocal b = = 1"), [[1, "syntax", 1]])
+    check("errors: types, by how strict the file is", ["", "--!nonstrict", "--!strict", "--!nocheck"].map(mode => problems(`${mode}\nlocal a: number = 'text'`)),
+        [[[1, "type-mismatch", 2]], [[1, "type-mismatch", 2]], [[1, "type-mismatch", 1]], []])
+    check("errors: a type that is not known, if those of the host are", [problems("local a: Gone"), problems("local a: Gone", "main.luau", { types: [] })], [[[0, "unknown-type", 2]], []])
+    check("errors: not of types in what a build wrote", problems("local a: number = 'text'", "out/main.luau", { output: "files", rootDir: "src", outDir: "out" }), [])
+}
+{
+    const hints = (source: string) => { const p = one(`‸${source}`); return p.analyzer.sweep(() => inlayHints(p.analyzer.getLuau(p.main)).map(h => [h.position.line, h.label])) }
+    const TWO = "local function two(): (number, number) return 1, 2 end\nlocal function f(a: number, b: number, c: number) end\n"
+    check("hints: the parameters that several values fill", hints(`${TWO}f(two())\nf(1, two())\nf(1, (two()))\nf(two(), 1)\nprint(two())\ntable.insert({}, two())`),
+        [[2, "a, b:"], [3, "b, c:"], [7, "pos, value:"]])
+    check("hints: of a method", hints(`${TWO}local t = {}\nfunction t:m(a: number, b: number) end\nt:m(two())`), [[4, "a, b:"]])
+}
+{
+    const added = (source: string, name: string, files: Record<string, string>, config?: Record<string, unknown>, path = "main.luau") => {
+        const p = project({ ...files, [path]: source }, config)
+        const item = p.analyzer.sweep(() => completion(p.analyzer, p.analyzer.getLuau(p.main), p.cursor).find(i => i.label === name && i.additionalTextEdits))
+        return item && TextDocument.applyEdits(p.main, item.additionalTextEdits!)
+    }
+    const files = { "Shop.luau": "return {}", "lib/init.luau": "return {}", "lib/my-part.luau": "return {}", "Other.tilua": "export const a = 1\n" }
+    check("requires: of a module", added("--!strict\n\n-- Buys.\nlocal a = Sh‸", "Shop", files), '--!strict\n\nlocal Shop = require("./Shop")\n\n-- Buys.\nlocal a = Sh')
+    check("requires: after the others", added('local Shop = require("./Shop")\nlocal b = 1\nprint(l‸)', "lib", files), 'local Shop = require("./Shop")\nlocal lib = require("./lib")\nlocal b = 1\nprint(l)')
+    check("requires: of a tilua module", added("‸", "Other", files), 'local Other = require("./Other")\n')
+    check("requires: not twice", added('local S = require("./Shop")\nprint(‸)', "Shop", files), undefined)
+    check("requires: from and to an init", [added("‸", "myPart", files, undefined, "lib/init.luau"), added("‸", "Shop", files, undefined, "lib/init.luau"), added("‸", "lib", files, undefined, "lib/x.luau")],
+        ['local myPart = require("@self/my-part")\n', 'local Shop = require("./Shop")\n', 'local lib = require("../lib")\n'])
+    check("requires: by instance, as the file does", added("local Shop = require(script.Parent.Shop)\nprint(‸)", "myPart", files),
+        'local Shop = require(script.Parent.Shop)\nlocal myPart = require(script.Parent.lib["my-part"])\nprint()')
+    const tree = { name: "Game", className: "DataModel", children: [
+        { name: "ReplicatedStorage", className: "ReplicatedStorage", children: [{ name: "Shop", className: "ModuleScript", filePaths: ["shared/Shop.luau"] }] },
+        { name: "ServerScriptService", className: "ServerScriptService", children: [
+            { name: "main", className: "Script", filePaths: ["server/main.server.luau"] }, { name: "Data", className: "ModuleScript", filePaths: ["server/Data.luau"] }] },
+    ] }
+    const mapped = { "shared/Shop.luau": "return {}", "server/Data.luau": "return {}", "shared/Unmapped.luau": "return {}", "map.json": JSON.stringify(tree) }
+    const at = (source: string, name: string) => added(source, name, mapped, { sourceMap: "map.json" }, "server/main.server.luau")
+    check("requires: by the sourcemap", [at("‸", "Shop"), at("‸", "Data"), at("‸", "Unmapped"), at("local Data = require(script.Parent.Data)\n‸", "Shop")],
+        ['local Shop = require("@game/ReplicatedStorage/Shop")\n', 'local Data = require("./Data")\n', undefined,
+            'local Data = require(script.Parent.Data)\nlocal Shop = require(game:GetService("ReplicatedStorage").Shop)\n'])
+    const host = { "node_modules/@tilua-types/host/index.d.luau":
+        '--#METADATA#{"SERVICES": ["Players", "Gone"]}\ndeclare extern type Players with\nend\ndeclare extern type DataModel with\n    function GetService(self, name: "Players"): Players\nend\ndeclare game: DataModel\n' }
+    check("services", [added("local a = 1\nPl‸", "Players", host), added("‸", "Gone", host), added('local Players = game:GetService("Players")\n‸', "Players", host)],
+        ['local Players = game:GetService("Players")\n\nlocal a = 1\nPl', undefined, undefined])
+}
+/** `name:type.modifier` of every token, in order. */
+function tokensOf(path: string, source: string): string[] {
+    const p = project({ [path]: `‸${source}` })
+    const { data } = p.analyzer.sweep(() => semanticTokens(p.analyzer.getLuau(p.main)))
+    const lines = source.split("\n")
+    const found: string[] = []
+    let [line, character] = [0, 0]
+    for (let i = 0; i < data.length; i += 5) {
+        character = data[i] ? data[i + 1] : character + data[i + 1]
+        line += data[i]
+        const modifiers = semanticTokensLegend.tokenModifiers.filter((_, bit) => data[i + 4] & 1 << bit)
+        found.push([`${lines[line].slice(character, character + data[i + 2])}:${semanticTokensLegend.tokenTypes[data[i + 3]]}`, ...modifiers].join("."))
+    }
+    return found
+}
+const tokens = (source: string) => tokensOf("main.luau", source).join(" ")
+
+check("colours: variables, functions and parameters", tokens("local a = 1\nlocal function f(x) return x + a end\nf(a)\nprint(missing)"),
+    "a:variable.declaration f:function.declaration x:parameter.declaration x:parameter a:variable f:function a:variable print:function.defaultLibrary missing:variable")
+check("colours: a function that is declared first", tokens("local f\nf = function() end\nf()"), "f:function.declaration f:function f:function")
+check("colours: fields and methods", tokens("local t = { a = 1, b = function() end }\nfunction t.x.c() end\nfunction t:d() return self.a end\nt:d()\nt.b()"),
+    "t:variable.declaration a:property.declaration b:method.declaration t:variable x:property c:method.declaration t:variable d:method.declaration self:parameter a:property t:variable d:method t:variable b:method")
+check("colours: const", tokens("const a = 1\nprint(a)\nconst function f() end\nexport const b = a"),
+    "const:keyword a:variable.declaration.readonly print:function.defaultLibrary a:variable.readonly const:keyword f:function.declaration.readonly export:keyword.control const:keyword b:variable.declaration.readonly a:variable.readonly")
+check("colours: types", tokens("export type Box<T> = { read value: T, [string]: Part }\ntype L = { Box<number> }\nlocal function f<U>(x: U, g: (n: number) -> ()): typeof(x) end"),
+    "export:keyword.control type:keyword Box:type.declaration T:typeParameter.declaration read:keyword value:property.declaration.readonly T:typeParameter string:type.defaultLibrary Part:class "
+    + "type:keyword L:type.declaration Box:type number:type.defaultLibrary "
+    + "f:function.declaration U:typeParameter.declaration x:parameter.declaration U:typeParameter g:parameter.declaration n:parameter.declaration number:type.defaultLibrary typeof:keyword x:parameter")
+check("colours: a type of another module", tokens('local M = require("./m")\nlocal a: M.T'), "M:variable.declaration require:function.defaultLibrary a:variable.declaration M:namespace T:type")
+check("colours: words that are names here", tokens("local type = type(1)\nlocal t = { read = 1, export = type }\nt.continue()\nwhile true do continue end"),
+    "type:variable.declaration type:function.defaultLibrary t:variable.declaration read:property.declaration export:property.declaration type:variable t:variable continue:property continue:keyword.control")
+check("colours: in an interpolated string", tokens("local a = 1\nlocal b = `x {a} {print(a :: number)}`"),
+    "a:variable.declaration b:variable.declaration a:variable print:function.defaultLibrary a:variable number:type.defaultLibrary")
+check("colours: a file with errors", tokens('local a = = 1\nprint(a)\nlocal s = "x'), "a:variable.declaration print:function.defaultLibrary a:variable s:variable.declaration")
+{
+    const source = "declare extern type A extends Part with\n    x: number\n    function m(self, a: A): ()\nend\ndeclare function f(a: A): number\ndeclare g: A\n"
+    check("colours: a definition file", tokensOf("types.d.luau", source).join(" "),
+        "declare:keyword extern:keyword type:keyword A:class.declaration extends:keyword Part:class with:keyword x:property.declaration number:type.defaultLibrary "
+        + "m:method.declaration a:parameter.declaration A:class declare:keyword f:function.declaration a:parameter.declaration A:class number:type.defaultLibrary declare:keyword g:variable.declaration A:class")
+    const p = project({ "types.d.luau": `‸${source}`, "bad.d.luau": "declare = 1" })
+    const problems = (d: TextDocument) => p.analyzer.sweep(() => diagnostics(p.analyzer.getLuau(d)).length)
+    check("a definition file has its own syntax", [problems(p.main), problems(p.document("bad.d.luau", "declare = 1")) > 0], [0, true])
+    const large = p.document("large.d.luau", "declare function f(a: number): number\n".repeat(20000))
+    check("a definition file can be large", problems(large), 0)
+}
 check("a document that is no file", (() => {
     const analyzer = new Analyzer()
     const text = (t: string, v: number) => TextDocument.create("untitled:Untitled-1", "luau", v, t)
@@ -234,7 +330,7 @@ check("rename: in every file", project({ "lib.luau": LIB.replace("twice", "twi�
 // `require` in tilua
 {
     const at = (source: string, files: Record<string, string>, config?: Record<string, unknown>, path = "main.tilua") => {
-        const p = project({ [path]: source, ...files }, config)
+        const p = project({ ...files, [path]: source }, config)
         const analysis = () => p.analyzer.get(p.main)
         return {
             p,
@@ -288,7 +384,8 @@ check("rename: in every file", project({ "lib.luau": LIB.replace("twice", "twi�
         check("tilua require: a circle", [first, p.problems(b), p.hoverText()], ["local c: unknown", [], "local c: unknown"])
     }
     check("tilua require: two tilua modules in a circle", at('const b = require("./b")\nexport const one = 1\nconst n: string = b.two\n‸', { "b.tilua": 'const a = require("./main")\nexport const two: number = a.one\n' }).problems(), NUMBER)
-    check("rename: not when tilua requires it", project({ "lib.luau": LIB.replace("twice", "twi‸ce"), "a.tilua": 'require("./lib").twice(1)\n' }).rename("double")?.toString().includes("a.tilua imports"), true)
+    check("rename: with what tilua requires", project({ "lib.luau": LIB.replace("twice", "twi‸ce"), "a.tilua": 'require("./lib").twice(1)\n' }).rename("double"),
+        { "a.tilua": 'require("./lib").double(1)\n', "lib.luau": LIB.replace("twice", "double") })
 }
 
 // Types that a Luau module exports
@@ -321,7 +418,7 @@ check("tilua: the `.tilua` is taken over what it was compiled to", (() => {
     check("luau: a tilua module", p.hoverText(), "function buy(item: Item, count: number): boolean")
     check("luau: a definition in tilua", p.definition(), "shop.tilua:3:buy")
     check("luau: references with one in tilua", p.references(), ["main.luau:2:buy", "shop.tilua:3:buy"])
-    check("luau: no rename of what tilua declares", p.rename("get"), "This is declared in tilua: rename it there, and here by hand")
+    check("luau: no rename where a tilua file cannot be read", p.rename("get"), "shop.tilua has a syntax error, so what it uses is not known")
     p.document("shop.tilua", SHOP.replace("boolean", "number").replace("true", "1"), 2)
     check("luau: an edit of the tilua module is seen", p.hoverText(), "function buy(item: Item, count: number): number")
 }
@@ -329,8 +426,87 @@ check("luau: a tilua module is a table of what it exports",
     one('local sh‸op = require("./shop")', { "shop.tilua": `${SHOP}export const price = 1\nexport default "shop"\n` }).hoverText(),
     'local shop: {\n    buy: (item: Item, count: number) -> boolean,\n    price: number,\n    default: "shop",\n}')
 check("luau: completion of a tilua module", one('local shop = require("./shop")\nshop.‸', { "shop.tilua": SHOP }).labels("."), ["buy"])
-check("rename: not when tilua imports it", project({ "lib.luau": LIB.replace("twice", "twi‸ce"), "a.tilua": 'import { twice } from "./lib"\ntwice(1)\n' }).rename("double")?.toString().includes("a.tilua imports"), true)
+check("rename: with what tilua imports", project({ "lib.luau": LIB.replace("twice", "twi‸ce"), "a.tilua": 'import { twice } from "./lib"\ntwice(1)\n' }).rename("double"),
+    { "a.tilua": 'import { double } from "./lib"\ndouble(1)\n', "lib.luau": LIB.replace("twice", "double") })
 check("rename: a local is no concern of tilua's", project({ "lib.luau": "local ‸a = 1\nreturn { a = a }", "a.tilua": 'import { a } from "./lib"\n' }).rename("b"), { "lib.luau": "local b = 1\nreturn { a = b }" })
+
+// Renames, from every place that has the name: all of them write the same.
+{
+    const applied = (files: Record<string, string>, main: string, name: string): Record<string, string> | string | null => {
+        const p = project({ ...files, [main]: files[main] })
+        if (main.endsWith(".luau")) return p.rename(name)
+        return p.analyzer.sweep(() => {
+            let edit: WorkspaceEdit | null
+            try { edit = tiluaRename(p.analyzer, p.analyzer.get(p.main), p.cursor, name) } catch (e) { return (e as Error).message }
+            return edit && Object.fromEntries(Object.entries(edit.changes!).map(([uri, edits]) => {
+                const path = pathOfUri(uri)!
+                return [relative(p.folder, path).replace(/\\/g, "/"), TextDocument.applyEdits(TextDocument.create(uri, "", 1, readFileSync(path, "utf8")), edits)]
+            }).sort())
+        })
+    }
+    /** `from` is a file, and the text there that ends in the name. */
+    const everywhere = (title: string, files: Record<string, string>, name: string, from: [string, string][], expected: Record<string, string>): void => {
+        for (const [path, text] of from) {
+            const at = files[path].indexOf(text) + text.length
+            check(`rename: ${title}, from ${path} at ${text}`, applied({ ...files, [path]: `${files[path].slice(0, at)}‸${files[path].slice(at)}` }, path, name), Object.fromEntries(Object.entries(expected).sort()))
+        }
+        // And what it wrote has no error that was not there.
+        const messages = (texts: Record<string, string>) => {
+            const p = project(texts)
+            return Object.entries(texts).filter(([path]) => path.endsWith(".tilua")).flatMap(([path, text]) => p.problems(p.document(path, text))).length
+        }
+        check(`rename: ${title} leaves what works`, messages({ ...files, ...expected }), messages(files))
+    }
+    const shop = {
+        "shop.tilua": "export interface Item { name: string }\nexport function buy(item: Item): boolean { return item.name == \"\" }\nconst again = { buy }\nprint(again.buy)\n",
+        "main.tilua": 'import { buy, Item } from "./shop"\nconst a: Item = { name: "" }\nprint(buy(a), { buy })\n',
+        "alias.tilua": 'import { buy as take } from "./shop"\nimport * as shop from "./shop"\nconst { buy } = require("./shop")\nprint(take, shop.buy, buy)\nconst b: shop.Item = { name: "" }\nprint(b)\n',
+        "pass.tilua": 'export { buy, Item } from "./shop"\n',
+        "Through.tilua": 'import { buy } from "./pass"\nprint(buy)\n',
+        "Other.tilua": "const buy = 1\nprint(buy)\n",
+        "use.luau": 'local shop = require("./shop")\nlocal item: shop.Item = { name = "" }\nshop.buy(item)\nlocal buy = 1\nreturn { buy = buy }',
+    }
+    everywhere("what tilua declares", shop, "get", [["shop.tilua", "function buy"], ["shop.tilua", "{ buy"], ["main.tilua", "import { buy"], ["main.tilua", "print(buy"], ["alias.tilua", "shop.buy"],
+        ["alias.tilua", "import { buy"], ["pass.tilua", "{ buy"], ["Through.tilua", "print(buy"], ["use.luau", "shop.buy"]], {
+        "alias.tilua": shop["alias.tilua"].replace("{ buy as", "{ get as").replace("const { buy }", "const { get: buy }").replace("shop.buy", "shop.get"),
+        "main.tilua": 'import { get, Item } from "./shop"\nconst a: Item = { name: "" }\nprint(get(a), { buy: get })\n',
+        "pass.tilua": 'export { get, Item } from "./shop"\n',
+        "shop.tilua": shop["shop.tilua"].replace("function buy", "function get").replace("{ buy }", "{ buy: get }"),
+        "Through.tilua": 'import { get } from "./pass"\nprint(get)\n',
+        "use.luau": shop["use.luau"].replace("shop.buy", "shop.get"),
+    })
+    everywhere("a type of tilua", shop, "Thing", [["shop.tilua", "interface Item"], ["shop.tilua", "item: Item"], ["main.tilua", "a: Item"], ["alias.tilua", "shop.Item"], ["use.luau", "shop.Item"]], {
+        "alias.tilua": shop["alias.tilua"].replace("shop.Item", "shop.Thing"), "main.tilua": shop["main.tilua"].replace(/Item/g, "Thing"),
+        "pass.tilua": shop["pass.tilua"].replace("Item", "Thing"), "shop.tilua": shop["shop.tilua"].replace(/Item/g, "Thing"), "use.luau": shop["use.luau"].replace("shop.Item", "shop.Thing"),
+    })
+    const lib = {
+        "lib.luau": LIB, "use.luau": 'local lib = require("./lib")\nlocal p: lib.Point = { x = lib.twice(1) }\nreturn p',
+        "main.tilua": 'import { twice, Point } from "./lib"\nconst p: Point = { x: twice(1) }\nprint(p)\n', "member.tilua": 'const lib = require("./lib")\nconst { twice: t } = lib\nprint(lib.twice(t(1)))\n',
+    }
+    everywhere("what Luau declares", lib, "double", [["lib.luau", "lib.twice"], ["use.luau", "lib.twice"], ["main.tilua", "{ twice"], ["main.tilua", "x: twice"], ["member.tilua", "{ twice"], ["member.tilua", "lib.twice"]],
+        Object.fromEntries(Object.entries(lib).map(([path, text]) => [path, text.replace(/twice/g, "double")])))
+    everywhere("a type of Luau", lib, "Place", [["lib.luau", "type Point"], ["use.luau", "lib.Point"], ["main.tilua", "p: Point"]],
+        Object.fromEntries(["lib.luau", "main.tilua", "use.luau"].map(path => [path, lib[path as "lib.luau"].replace(/Point/g, "Place")])))
+
+    check("rename: not to a name that is taken where it is imported", applied({ ...lib, "main.tilua": 'import { twice‸ } from "./lib"\nconst double = 1\nprint(twice(double))\n' }, "main.tilua", "double"), "'double' is already a name in main.tilua")
+    check("rename: not to what is a keyword of the other", applied({ ...lib, "main.tilua": lib["main.tilua"].replace("{ twice", "{ twi‸ce") }, "main.tilua", "local"), "'local' is not a name in Luau")
+    check("rename: not a field that tilua may use", applied({ ...lib, "lib.luau": LIB.replace("{ x", "{ x‸") }, "lib.luau", "y")?.toString().includes("imports the module"), true)
+    const alone = (source: string, name = "z") => { const found = applied({ "main.tilua": source }, "main.tilua", name); return found && typeof found === "object" ? found["main.tilua"] : found }
+    check("rename: in a tilua file alone", [
+        "const a‸ = 1\nconst t = { a }\n", "const t = { a: 1 }\nconst { a } = t\nprint(a‸)\n", "class Dog‸ {}\nconst d: Dog = Dog.new()\nprint(d)\n",
+        'import { gone } from "./gone"\nprint(gone‸)\n', "type A‸ = number\nfunction f<A>(a: A) {}\nconst b: A = 1\n", "const a = 1\nfunction f(a‸: number) { return a }\n",
+    ].map(source => alone(source)), [
+        "const z = 1\nconst t = { a: z }\n", "const t = { a: 1 }\nconst { a: z } = t\nprint(z)\n", "class z {}\nconst d: z = z.new()\nprint(d)\n",
+        'import { gone as z } from "./gone"\nprint(z)\n', "type z = number\nfunction f<A>(a: A) {}\nconst b: z = 1\n", "const a = 1\nfunction f(z: number) { return z }\n",
+    ])
+    check("rename: nothing of a type library", [applied({ "main.tilua": "const p: Part‸ = newPart()\n" }, "main.tilua", "z"), applied({ "main.tilua": "const p = newPart‸()\n" }, "main.tilua", "z")], [null, null])
+    {
+        const p = project({ ...shop, "main.tilua": shop["main.tilua"].replace("print(buy", "print(buy‸") })
+        const ask = (declaration: boolean) => p.analyzer.sweep(() => tiluaReferences(p.analyzer, p.analyzer.get(p.main), p.cursor, declaration).map(p.place))
+        check("references: in both languages", [ask(true).length, ask(true).includes("use.luau:3:buy"), ask(true).includes("shop.tilua:2:buy"), ask(false).includes("shop.tilua:2:buy")], [12, true, true, false])
+        check("rename: what it is about", p.analyzer.sweep(() => tiluaPrepareRename(p.analyzer, p.analyzer.get(p.main), p.cursor)?.placeholder), "buy")
+    }
+}
 
 // Luau -> tilua -> Luau, in both orders of opening them.
 for (const order of [["a.luau", "b.tilua"], ["b.tilua", "a.luau"]]) {

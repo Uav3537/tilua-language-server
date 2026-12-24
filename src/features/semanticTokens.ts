@@ -24,8 +24,8 @@ const TOKEN_TYPES = [
 ] as const
 const TOKEN_MODIFIERS = ["declaration", "readonly", "defaultLibrary", "control"] as const
 
-type TokenType = typeof TOKEN_TYPES[number]
-type TokenModifier = typeof TOKEN_MODIFIERS[number]
+export type TokenType = typeof TOKEN_TYPES[number]
+export type TokenModifier = typeof TOKEN_MODIFIERS[number]
 
 export const semanticTokensLegend: SemanticTokensLegend = {
     tokenTypes: [...TOKEN_TYPES],
@@ -56,12 +56,13 @@ interface Entry {
     modifiers: readonly TokenModifier[]
 }
 
-type Add = (at: { line: { start: number }; column: { start: number } }, length: number,
+export type Add = (at: { line: { start: number }; column: { start: number } }, length: number,
     type: TokenType, modifiers?: readonly TokenModifier[]) => void
 
-export function semanticTokens(analysis: Analysis): SemanticTokens {
-    // Keyed by start position: the first classification of a token wins, so
-    // the AST's reading of a word takes precedence over the keyword fallback.
+/** Collects tokens by where they start. The first classification of a token
+ *  wins, so the AST's reading of a word takes precedence over the keyword
+ *  fallback. */
+export function tokenCollector(): { add: Add; result: () => SemanticTokens } {
     const entries = new Map<string, Entry>()
     const add: Add = (at, length, type, modifiers = []) => {
         const line = at.line.start - 1
@@ -69,6 +70,11 @@ export function semanticTokens(analysis: Analysis): SemanticTokens {
         const key = `${line}:${character}`
         if (!entries.has(key)) entries.set(key, { line, character, length, type, modifiers })
     }
+    return { add, result: () => ({ data: encode([...entries.values()]) }) }
+}
+
+export function semanticTokens(analysis: Analysis): SemanticTokens {
+    const { add, result } = tokenCollector()
 
     let tokens: Token[] = []
     try {
@@ -97,7 +103,7 @@ export function semanticTokens(analysis: Analysis): SemanticTokens {
         add(token, value.length, "keyword", CONTROL_KEYWORDS.has(value) ? ["control"] : [])
     }
 
-    return { data: encode([...entries.values()]) }
+    return result()
 }
 
 type AnyNode = Spanned & Record<string, unknown>
